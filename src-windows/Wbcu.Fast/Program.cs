@@ -24,16 +24,42 @@ namespace Wbcu.Fast;
 public static class Program
 {
     private static string PipeName =>
-        "wbcu-worker-" + Environment.UserName.Replace(" ", "_");
+        Environment.GetEnvironmentVariable("WBCU_WORKER_PIPE") ?? ("wbcu-worker-" + Environment.UserName.Replace(" ", "_"));
 
     public static int Main(string[] argv)
+    {
+        if (argv.Length != 1 || argv[0] != "stdio") return Run(argv);
+
+        Console.InputEncoding = new UTF8Encoding(false);
+        Console.OutputEncoding = new UTF8Encoding(false);
+        string? line;
+        while ((line = Console.ReadLine()) != null)
+        {
+            try
+            {
+                var request = JsonSerializer.Deserialize<string[]>(line);
+                if (request is not { Length: > 0 } || request.Any(s => s == null) ||
+                    request[0] is not ("capture" or "click" or "ping" or "status"))
+                {
+                    Error("bad_args", "需要 capture/click/ping/status 参数数组");
+                    continue;
+                }
+                Run(request);
+            }
+            catch (JsonException) { Error("bad_args", "需要每行一个 JSON 字符串数组"); }
+        }
+        return 0;
+    }
+
+    private static int Run(string[] argv)
     {
         var t0 = Stopwatch.GetTimestamp();
 
         if (argv.Length == 0 || argv[0] is "-h" or "--help")
         {
             Console.WriteLine("wbcuf capture --id <session>|--hwnd <0x..> --out <path>");
-            Console.WriteLine("wbcuf ping | status");
+            Console.WriteLine("wbcuf click --id <session> --screenshot-id <id> --x <pixel> --y <pixel>");
+            Console.WriteLine("wbcuf ping | status | stdio");
             return 0;
         }
 
@@ -44,9 +70,10 @@ public static class Program
         {
             return cmd switch
             {
-                "ping" => Send(new { op = "ping" }, opt),
-                "status" => Send(new { op = "status" }, opt),
+                "ping" => Send(new { op = "ping" }),
+                "status" => Send(new { op = "status" }),
                 "capture" => Capture(opt, t0),
+                "click" => Click(opt, t0),
                 "bench" => Bench(opt),
                 _ => Error("unknown_command", $"未知命令：{cmd}"),
             };
@@ -65,14 +92,19 @@ public static class Program
     /// </summary>
     private static int Bench(Dictionary<string, string> opt)
     {
-        var n = int.TryParse(opt.GetValueOrDefault("n", "1000"), out var v) ? v : 1000;
+        if (!int.TryParse(opt.GetValueOrDefault("n", "1000"), out var n) || n < 1 || n > 100000)
+            return Error("bad_args", "--n 必须是 1..100000 的整数");
         var opName = opt.GetValueOrDefault("op", "ping") ?? "ping";
+        if (opName is not ("ping" or "status" or "capture"))
+            return Error("bad_args", "--op 仅支持 ping、status、capture");
         opt.TryGetValue("id", out var sid);
         opt.TryGetValue("hwnd", out var hwnd);
 
         string? targetHwnd = hwnd;
         if (string.IsNullOrEmpty(targetHwnd) && !string.IsNullOrEmpty(sid))
             targetHwnd = ResolveHwndFromSession(sid!);
+        if (opName == "capture" && string.IsNullOrEmpty(targetHwnd))
+            return Error("bad_args", "capture 需要有效的 --id 或 --hwnd");
 
         var times = new List<double>(n);
         var fails = 0;
@@ -92,7 +124,12 @@ public static class Program
             var ms = Elapsed(t);
 
             if (reply == null) fails++;
-            else reply.Dispose();
+            else
+            {
+                using (reply)
+                    if (!reply.RootElement.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True)
+                        fails++;
+            }
 
             times.Add(ms);
         }
@@ -151,10 +188,11 @@ public static class Program
         {
             var dir = Path.Combine(Path.GetTempPath(), "wbcu");
             Directory.CreateDirectory(dir);
-            outPath = Path.Combine(dir, $"shot-{DateTime.Now:HHmmss}-{hwndArg!.Replace("0x", "")}.png");
+            outPath = Path.Combine(dir, $"shot-{Guid.NewGuid():N}.png");
         }
+        outPath = Path.GetFullPath(outPath);
 
-        var reply = SendRaw(new { op = "capture", hwnd = hwndArg, @out = outPath }, 120);
+        var reply = SendRaw(new { op = "capture", hwnd = hwndArg, session = sid, @out = outPath }, 120);
         if (reply == null)
         {
             return Error("worker_unreachable", "Worker 未运行或管道不可达", exit: 2);
@@ -163,13 +201,29 @@ public static class Program
         using (reply)
         {
             var ms = Elapsed(t0);
-            Emit(reply.RootElement, ms, opt.ContainsKey("json") || true);
+            Emit(reply.RootElement, ms);
             var ok = reply.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean();
             return ok ? 0 : 1;
         }
     }
 
-    private static int Send(object payload, Dictionary<string, string> opt)
+    private static int Click(Dictionary<string, string> opt, long started)
+    {
+        if (!opt.TryGetValue("id", out var session) || !opt.TryGetValue("screenshot-id", out var screenshotId)
+            || !int.TryParse(opt.GetValueOrDefault("x"), out var x)
+            || !int.TryParse(opt.GetValueOrDefault("y"), out var y)
+            || opt.Keys.Any(k => k is not ("id" or "screenshot-id" or "x" or "y" or "json" or "task-id")))
+            return Error("bad_args", "需要 --id --screenshot-id --x --y；仅支持截图像素坐标");
+
+        var request = new { op = "click", session, screenshotId, x, y, taskId = opt.GetValueOrDefault("task-id") };
+        using var reply = SendRaw(request, 120);
+        if (reply == null)
+            return Error("outcome_unknown", "未收到操作回执，请重新观察目标状态后再决定是否点击");
+        Emit(reply.RootElement, Elapsed(started));
+        return reply.RootElement.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True ? 0 : 1;
+    }
+
+    private static int Send(object payload)
     {
         var t0 = Stopwatch.GetTimestamp();
         var reply = SendRaw(payload, 120);
@@ -177,29 +231,18 @@ public static class Program
 
         using (reply)
         {
-            Emit(reply.RootElement, Elapsed(t0), true);
-            return 0;
+            Emit(reply.RootElement, Elapsed(t0));
+            return reply.RootElement.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True ? 0 : 1;
         }
     }
 
-    private static void Emit(JsonElement root, double clientMs, bool asJson)
+    private static void Emit(JsonElement root, double clientMs)
     {
         // 在 Worker 返回的 JSON 外层补上客户端侧耗时与传输信息，
         // 让调用方能区分「Worker 内耗时」和「客户端+传输耗时」。
         var doc = new Dictionary<string, object?>();
-        foreach (var p in root.EnumerateObject())
-        {
-            doc[p.Name] = p.Value.ValueKind switch
-            {
-                JsonValueKind.Object => JsonSerializer.Deserialize<Dictionary<string, object?>>(p.Value.GetRawText()),
-                JsonValueKind.Array => JsonSerializer.Deserialize<List<object?>>(p.Value.GetRawText()),
-                JsonValueKind.String => p.Value.GetString(),
-                JsonValueKind.Number => p.Value.TryGetInt64(out var l) ? l : p.Value.GetDouble(),
-                JsonValueKind.True => true,
-                JsonValueKind.False => false,
-                _ => null,
-            };
-        }
+        foreach (var property in root.EnumerateObject())
+            doc[property.Name] = property.Value;
 
         doc["transport"] = new Dictionary<string, object?>
         {
@@ -272,6 +315,7 @@ public static class Program
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "wbcu", "sessions");
             var path = Path.Combine(dir, sessionId + ".json");
+            if (sessionId.Length > 100 || !sessionId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')) return null;
             if (!File.Exists(path)) return null;
 
             using var doc = JsonDocument.Parse(File.ReadAllText(path));

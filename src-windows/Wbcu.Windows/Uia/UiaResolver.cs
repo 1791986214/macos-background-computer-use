@@ -251,7 +251,7 @@ public static class UiaResolver
     /// 失败时给出具体原因（找不到 / 没有该 Pattern / provider 抛异常），不假装成功。
     /// </summary>
     public static (bool Ok, string Method, string Failure, double Ms) Act(
-        IntPtr hwnd, Selector selector, string verb, string? text = null)
+        IntPtr hwnd, Selector selector, string verb, string? text = null, int scrollSteps = -1)
     {
         return UiaThread.Instance.Run(uia =>
         {
@@ -330,7 +330,12 @@ public static class UiaResolver
                         if (TryPattern(uia, el, UiaIds.ScrollPattern, out var s2))
                         {
                             var sc = (IUIAutomationScrollPattern)s2!;
-                            sc.Scroll(ScrollAmount.ScrollAmount_LargeDecrement, ScrollAmount.ScrollAmount_NoAmount);
+                            if (sc.CurrentVerticallyScrollable == 0)
+                                return (false, "none", "元素不能纵向滚动", 0.0);
+                            var direction = scrollSteps < 0 ? ScrollAmount.ScrollAmount_SmallIncrement
+                                                           : ScrollAmount.ScrollAmount_SmallDecrement;
+                            for (var i = 0; i < Math.Abs(scrollSteps); i++)
+                                sc.Scroll(ScrollAmount.ScrollAmount_NoAmount, direction);
                             return (true, "uia_scroll", "", (double)(Environment.TickCount64 - t0));
                         }
                         return (false, "none", "元素不提供 scroll Pattern", (double)(Environment.TickCount64 - t0));

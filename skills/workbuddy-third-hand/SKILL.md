@@ -1,6 +1,6 @@
 ---
 name: workbuddy-third-hand
-version: 0.6.7
+version: 0.6.8
 description: WorkBuddy Third Hand —— 给 WorkBuddy 的第三只手，macOS 与 Windows 双平台。用各自平台的原生技术（macOS：ScreenCaptureKit + Accessibility + 进程级事件投递；Windows：Windows.Graphics.Capture + UI Automation + 定向窗口消息）在后台操作指定应用，优先不抢占用户真实鼠标、不切换前台、不抢键盘焦点，并且每次操作都读值验证。当用户要求「帮我操作另一个应用」「在后台完成桌面任务」「不要影响我正在用的鼠标」「读一下另一个应用里的信息」「点一下那个按钮」「同时在两个应用里干活」「用虚拟鼠标操作某个窗口」，或需要在计算器 / 记事本 / 文件资源管理器 / Finder / 文本编辑 / Electron 应用里做自动化时使用。
 agent_created: true
 ---
@@ -204,14 +204,14 @@ wbcu.exe session end --id $sid
 
 ### 工具选择规则（必须遵守）
 
-**已经建立 Third Hand 目标窗口会话时，针对该窗口的一切视觉观察，一律用绑定 HWND 的 `wbcu capture`。**
+**已经建立 Third Hand 目标窗口会话时，针对该窗口的一切视觉观察，一律用绑定 HWND 的 `wbcu.exe capture` 或 `wbcuf.exe capture`。**
 
 - 不得为了绕过捕获异常，自行改用桌面截图、屏幕区域截图或前台应用截图，再当成目标窗口画面。
   这类替代品抓的是"屏幕上最上层的像素"，用户一切窗口就会截到别的软件。
 - 允许 WorkBuddy 在**其他独立任务**中继续使用自己的截图工具（浏览器、普通文件处理等），不需要禁用。
 - 这是**工具选择规则**，不是全局工具拦截机制 —— 不做工具路由门禁。
 
-判断依据很简单：要看的画面属于某个已 attach 的窗口，就走 `wbcu capture`；
+判断依据很简单：要看的画面属于某个已 attach 的窗口，就走 `wbcu.exe capture` 或 `wbcuf.exe capture`；
 不属于任何目标窗口（比如看整个桌面布局），才用自己的截图。
 
 ### 常驻 Worker（v0.6.4）
@@ -331,3 +331,16 @@ Windows 对应手段：`windows --app X`（z 序与几何）、`session state`�
 - 安装：`docs/installation.md`（macOS）/ `docs/windows-installation.md`（Windows）
 - 能力矩阵：`docs/capability-matrix.md`（macOS）/ `docs/windows-capability-matrix.md`（Windows）
 - 跨平台契约：`contract/README.md`（动作、结果、验证口径的唯一权威定义）
+
+### Windows 连续截图与后台点击
+
+需要从截图定位时，先用 `wbcu.exe attach --app <pid> --new --json` 取得会话，再调用一次 `wbcu.exe capture --id <id> --json` 启动 Worker。发布包中同目录的 `wbcuf.exe stdio` 可以保持运行。向它的标准输入逐行写入 UTF-8 JSON 字符串数组，每行读回一个 JSON 对象。
+
+```jsonl
+["capture","--id","<id>","--out","frame.png"]
+["click","--id","<id>","--screenshot-id","<data.screenshotId>","--x","82","--y","70","--task-id","<task>"]
+```
+
+打开刚写出的 PNG，按原始截图像素定位。每个截图标识最多消费一次，有效期为 30 秒。再次截图、窗口位置或尺寸变化后请重新定位。旧版 Worker 或无法可靠对应像素的降级截图可能没有标识，此时可以用 `wbcu.exe inspect` 定位 UIA 元素。点击结果中的 `delivered` 表示投递结果。再抓图或使用 `verify` 核对界面变化。收到 `outcome_unknown` 时先核对当前界面。任务结束后关闭标准输入，并用 `wbcu.exe session end --id <id> --json` 收尾。
+
+Windows 输入回执包含操作编号和前后台、鼠标位置的前后采样。可用 `--task-id` 在同一任务内关联 `%LOCALAPPDATA%\wbcu\perf.jsonl` 中的记录。

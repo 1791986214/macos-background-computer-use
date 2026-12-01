@@ -32,6 +32,10 @@ public static class TargetedInput
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var outcome = new ActionOutcome();
 
+        if (!Native.GetWindowRect(windowHwnd, out var bounds) ||
+            screenX < bounds.Left || screenX >= bounds.Right || screenY < bounds.Top || screenY >= bounds.Bottom)
+            return ActionOutcome.Fail("点击位置在目标窗口之外");
+
         var target = DeepestChildAt(windowHwnd, screenX, screenY);
         if (target == IntPtr.Zero) target = windowHwnd;
 
@@ -42,6 +46,9 @@ public static class TargetedInput
         // 参数形同虚设，用户明确授权了却还是点不动。
         if (allowGlobal)
         {
+            var hit = Native.WindowFromPoint(new Native.POINT(screenX, screenY));
+            if (hit != windowHwnd && !Native.IsChild(windowHwnd, hit))
+                return ActionOutcome.Fail("目标点已被其他窗口遮挡，需重新观察目标");
             var ok = GlobalInput.Click(screenX, screenY);
             outcome.Method = MethodGlobal;
             outcome.Delivered = ok;
@@ -151,7 +158,7 @@ public static class TargetedInput
             // 注意：这要求调用方已经点进目标输入框（焦点），本方法不负责聚焦。
             if (allowGlobal)
             {
-                var typed = GlobalInput.TypeText(text);
+                var typed = GlobalInput.TypeText(windowHwnd, text);
                 return new ActionOutcome
                 {
                     Ok = typed,
@@ -188,6 +195,16 @@ public static class TargetedInput
         }
 
         var hwnd = TargetHwndFor(windowHwnd, selector);
+        if (allowGlobal)
+        {
+            var typed = GlobalInput.TypeText(windowHwnd, text);
+            return new ActionOutcome
+            {
+                Ok = typed, Delivered = typed, Method = MethodGlobal, Escalated = true,
+                FailureReason = typed ? "" : "全局输入失败或目标已失去焦点",
+                DispatchMs = sw.Elapsed.TotalMilliseconds,
+            };
+        }
         var okChars = PostChars(hwnd, text, out var reason);
         var outcome = new ActionOutcome
         {
@@ -198,20 +215,6 @@ public static class TargetedInput
             DispatchMs = sw.Elapsed.TotalMilliseconds,
             Notes = { $"WM_CHAR 投递到 0x{hwnd.ToInt64():X}" },
         };
-
-        if (!okChars && allowGlobal)
-        {
-            foreach (var ch in text)
-            {
-                GlobalInput.Key((ushort)ch, false);
-                GlobalInput.Key((ushort)ch, true);
-            }
-            outcome.Method = MethodGlobal;
-            outcome.Escalated = true;
-            outcome.Delivered = true;
-            outcome.Ok = true;
-            outcome.Notes.Add("退化为全局键盘注入（会进入用户当前焦点窗口）");
-        }
 
         return outcome;
     }
@@ -238,17 +241,21 @@ public static class TargetedInput
         }
 
         var why = "";
-        var allDown = true;
+        var attempted = 0;
+        var sent = true;
         foreach (var vk in vks)
         {
-            // 不短路：每个键都要按顺序发下去，任何一个失败都要记下来
-            if (!SendKey(windowHwnd, vk, up: false, out why)) allDown = false;
+            attempted++;
+            if (!SendKey(windowHwnd, vk, up: false, out why)) { sent = false; break; }
         }
-        for (var i = vks.Count - 1; i >= 0; i--)
+        for (var i = attempted - 1; i >= 0; i--)
         {
-            SendKey(windowHwnd, vks[i], up: true, out _);
+            if (!SendKey(windowHwnd, vks[i], up: true, out var releaseFailure))
+            {
+                sent = false;
+                if (why.Length == 0) why = releaseFailure;
+            }
         }
-        var sent = allDown;
 
         var outcome = new ActionOutcome
         {
@@ -260,14 +267,22 @@ public static class TargetedInput
             Notes = { $"WM_KEYDOWN/UP 投递 {combo} → 0x{windowHwnd.ToInt64():X}" },
         };
 
-        if (!sent && allowGlobal)
+        if (!sent && attempted == 1 && why.StartsWith("WM_KEYDOWN", StringComparison.Ordinal) &&
+            allowGlobal && Native.GetForegroundWindow() == windowHwnd)
         {
-            foreach (var vk in vks) GlobalInput.Key(vk, false);
-            for (var i = vks.Count - 1; i >= 0; i--) GlobalInput.Key(vks[i], true);
+            var pressed = new List<ushort>();
+            foreach (var vk in vks)
+            {
+                if (Native.GetForegroundWindow() != windowHwnd || !GlobalInput.Key(vk, false)) break;
+                pressed.Add(vk);
+            }
+            var complete = pressed.Count == vks.Count;
+            for (var i = pressed.Count - 1; i >= 0; i--) complete &= GlobalInput.Key(pressed[i], true);
             outcome.Method = MethodGlobal;
             outcome.Escalated = true;
-            outcome.Delivered = true;
-            outcome.Ok = true;
+            outcome.Delivered = complete;
+            outcome.Ok = complete;
+            outcome.FailureReason = complete ? "" : "全局按键组合投递未完成";
         }
         return outcome;
     }
@@ -277,9 +292,12 @@ public static class TargetedInput
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
 
+        if (dy is < -273 or > 273) return ActionOutcome.Fail("滚轮刻度超出单次消息范围");
+        if (dy == 0) return new ActionOutcome { Ok = true, Delivered = true, Method = "no_op" };
+
         if (selector != null && selector.Kind != SelectorKind.Auto)
         {
-            var (ok, method, fail, _) = Uia.UiaResolver.Act(windowHwnd, selector, "scroll");
+            var (ok, method, fail, _) = Uia.UiaResolver.Act(windowHwnd, selector, "scroll", scrollSteps: dy);
             if (ok)
             {
                 return new ActionOutcome
@@ -375,18 +393,15 @@ public static class TargetedInput
             return false;
         }
 
-        var any = false;
-        foreach (var ch in text)
+        for (var i = 0; i < text.Length; i++)
         {
-            var ok = Native.SendMessageTimeoutW(hwnd, Native.WM_CHAR, (IntPtr)ch, (IntPtr)1,
+            var ok = Native.SendMessageTimeoutW(hwnd, Native.WM_CHAR, (IntPtr)text[i], (IntPtr)1,
                                                 Native.SMTO_BLOCK | Native.SMTO_ABORTIFHUNG, 150, out _) != IntPtr.Zero;
-            any |= ok;
-        }
-
-        if (!any)
-        {
-            why = "WM_CHAR 全部未被处理（该控件可能只接受真实键盘输入或 UIA ValuePattern）";
-            return false;
+            if (!ok)
+            {
+                why = $"WM_CHAR 在第 {i + 1} 个 UTF-16 单元投递时失败，请回读当前内容";
+                return false;
+            }
         }
         return true;
     }

@@ -52,6 +52,10 @@ else { $publishArgs += '--self-contained'; $publishArgs += 'false' }
 dotnet publish @publishArgs
 if ($LASTEXITCODE -ne 0) { throw "publish failed" }
 
+$publishArgs[0] = Join-Path $here 'Wbcu.Fast\Wbcu.Fast.csproj'
+dotnet publish @publishArgs
+if ($LASTEXITCODE -ne 0) { throw "fast publish failed" }
+
 # Test apps are only useful for the GUI acceptance suite, ship them beside the engine.
 dotnet publish (Join-Path $here 'Wbcu.TestApp.Win32\Wbcu.TestApp.Win32.csproj') -c $Configuration -r $Runtime -o (Join-Path $out 'testapps') --nologo
 dotnet publish (Join-Path $here 'Wbcu.GuiTests\Wbcu.GuiTests.csproj') -c $Configuration -r $Runtime -o (Join-Path $out 'testapps') --nologo

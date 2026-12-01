@@ -23,7 +23,7 @@ public static class WorkerClient
 {
     /// <summary>按当前用户名隔离管道，避免多用户会话互相串。</summary>
     public static string PipeName =>
-        "wbcu-worker-" + Environment.UserName.Replace(" ", "_");
+        Environment.GetEnvironmentVariable("WBCU_WORKER_PIPE") ?? ("wbcu-worker-" + Environment.UserName.Replace(" ", "_"));
 
     private static readonly object Gate = new();
     private static long _lastStartAttemptMs;

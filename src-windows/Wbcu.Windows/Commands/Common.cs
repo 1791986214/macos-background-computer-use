@@ -78,30 +78,34 @@ public static class Common
     }
 
     /// <summary>把一次动作的耗时落到 perf.jsonl（只记实测值，不估算）。</summary>
-    public static void AppendPerf(string action, string method, bool delivered, bool ok,
-                                  double dispatchMs, VerifyReport? report, double endToEndMs)
+    public static void RecordInput(string? requestedTaskId, ResultEnvelope result, Input.SafetySnapshot before,
+                                   SessionRecord? session, WindowInfo win, double dispatchMs, double? verifyMs)
     {
+        var safety = before.Compare(Input.SafetySnapshot.Take(), result);
+        var operationId = Guid.NewGuid().ToString("N");
+        var taskId = requestedTaskId ?? session?.Id;
+        result.With("safety", safety).With("operationId", operationId).With("taskId", taskId);
+        var row = new
+        {
+            ts = DateTime.UtcNow, operationId, taskId, session = session?.Id,
+            hwnd = win.HwndHex, pid = win.Pid, result.Action, result.Method, result.Delivered,
+            result.Ok, dispatchMs, verifyMs, endToEndMs = result.ElapsedMs,
+            verifyResult = result.Verification?.Result.ToWire(), safety,
+        };
         try
         {
-            var rec = new Dictionary<string, object?>
+            using var mutex = new Mutex(false, @"Local\wbcu-input-perf");
+            try
             {
-                ["ts"] = DateTime.UtcNow.ToString("O"),
-                ["action"] = action,
-                ["method"] = method,
-                ["delivered"] = delivered,
-                ["ok"] = ok,
-                ["dispatchMs"] = Math.Round(dispatchMs, 2),
-                ["verifyMs"] = report == null ? null : Math.Round(report.Confidence * 0, 2), // 占位：真实值由调用方补
-                ["endToEndMs"] = Math.Round(endToEndMs, 2),
-                ["verifyResult"] = report?.Result.ToWire(),
-            };
-            File.AppendAllText(Paths.Perf, Json.Serialize(rec) + Environment.NewLine);
+                if (!mutex.WaitOne(250)) { result.Warn("输入诊断日志正忙"); return; }
+            }
+            catch (AbandonedMutexException) { /* The previous writer exited. */ }
+            try { File.AppendAllText(Paths.Perf, Json.Serialize(row) + Environment.NewLine); }
+            finally { mutex.ReleaseMutex(); }
         }
-        catch
-        {
-            // 性能采样失败绝不影响主流程
-        }
+        catch (Exception ex) { result.Warn("输入诊断写入失败：" + ex.GetType().Name); }
     }
+
 }
 
 public static class SessionRecordExtensions

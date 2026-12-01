@@ -37,17 +37,18 @@ public static class GhostClient
     {
         try
         {
-            using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.None);
+            using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
             pipe.Connect(timeoutMs);
 
             using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true };
             using var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, leaveOpen: true);
 
             writer.WriteLine(Json.Serialize(op));
-            var line = reader.ReadLine() ?? "";
+            using var timeout = new CancellationTokenSource(timeoutMs);
+            var line = reader.ReadLineAsync(timeout.Token).AsTask().GetAwaiter().GetResult() ?? "";
             if (line.Length == 0) return new Reply { Ok = false, Error = "空响应" };
 
-            var doc = System.Text.Json.JsonDocument.Parse(line);
+            using var doc = System.Text.Json.JsonDocument.Parse(line);
             var ok = doc.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean();
             return new Reply { Ok = ok, Raw = line };
         }

@@ -395,7 +395,7 @@ public static class Commands
         var outPath = ctx.Args.Str("out");
         if (string.IsNullOrEmpty(outPath))
         {
-            outPath = Path.Combine(Paths.TempDir, $"shot-{DateTime.Now:HHmmss}-{win.Hwnd.ToInt64():X}.png");
+            outPath = Path.Combine(Paths.TempDir, $"shot-{Guid.NewGuid():N}.png");
         }
         else if (!Path.IsPathRooted(outPath))
         {
@@ -407,7 +407,7 @@ public static class Commands
         //    与帧池重建。连不上就静默回落本地，绝不阻塞。
         // v0.6.6：Worker 恢复为默认执行后端。
         // 两个挂死成因已修：客户端读操作带超时（不再永久阻塞）、服务端多监听实例（不再单点堵死）。
-        if (!ctx.Args.Flag("no-worker"))
+        if (!ctx.Args.Flag("no-worker") && !ctx.Args.Flag("printwindow"))
         {
             if (WorkerClient.Ensure(120))
             {
@@ -580,6 +580,7 @@ public static class Commands
         GhostFeedback(rec, win, gx, gy);
 
         // ---- 验证 ----
+        var verificationStarted = Stopwatch.GetTimestamp();
         VerifyReport report;
         if (doVerify && before != null)
         {
@@ -602,23 +603,20 @@ public static class Commands
         env.ElapsedMs = sw.Elapsed.TotalMilliseconds;
         env.Method = outcome.Method;
         env.ApplyVerification(report, outcome.Delivered);
+        if (!outcome.Delivered && outcome.FailureReason.Length > 0) env.FailureReason = outcome.FailureReason;
 
-        env.FrontAppPreserved = safety.FrontAppPreserved();
-        env.PhysicalCursorPreserved = safety.CursorPreserved();
+        Common.RecordInput(ctx.Args.Str("task-id"), env, safety, rec, win, outcome.DispatchMs,
+            before == null ? null : Stopwatch.GetElapsedTime(verificationStarted).TotalMilliseconds);
 
         env.With("session", rec?.Id)
            .With("window", new { hwnd = win.HwndHex, pid = win.Pid, title = win.Title })
            .With("point", new { x = gx, y = gy })
            .With("target", selector?.Describe() ?? $"{gx},{gy}")
-           .With("dispatchMs", Math.Round(dispatchMs, 2))
-           .With("safety", safety.ToJson(env.FrontAppPreserved, env.PhysicalCursorPreserved));
+           .With("dispatchMs", Math.Round(dispatchMs, 2));
 
         foreach (var n in outcome.Notes) env.Warn(n);
         if (!string.IsNullOrEmpty(outcome.UiaError)) env.With("uiaError", outcome.UiaError);
         if (outcome.Escalated) env.With("escalated", true);
-
-        Common.AppendPerf("click", outcome.Method, outcome.Delivered, env.Ok,
-                          dispatchMs, report, env.ElapsedMs);
 
         ctx.Emit(env);
         return env.Ok ? ExitCodes.Ok
@@ -643,6 +641,7 @@ public static class Commands
         Probe? before = !string.IsNullOrEmpty(exp.Value) ? StateProbe.Take(win.Hwnd, stateSel) : null;
         var outcome = TargetedInput.SetText(win.Hwnd, selector, text!, ctx.Args.Flag("allow-global"));
 
+        var verificationStarted = Stopwatch.GetTimestamp();
         VerifyReport report;
         if (before != null)
         {
@@ -662,8 +661,9 @@ public static class Commands
         env.ElapsedMs = sw.Elapsed.TotalMilliseconds;
         env.Method = outcome.Method;
         env.ApplyVerification(report, outcome.Delivered);
-        env.FrontAppPreserved = safety.FrontAppPreserved();
-        env.PhysicalCursorPreserved = safety.CursorPreserved();
+        if (!outcome.Delivered && outcome.FailureReason.Length > 0) env.FailureReason = outcome.FailureReason;
+        Common.RecordInput(ctx.Args.Str("task-id"), env, safety, rec, win, outcome.DispatchMs,
+            before == null ? null : Stopwatch.GetElapsedTime(verificationStarted).TotalMilliseconds);
         env.With("chars", text!.Length).With("session", rec?.Id).With("method", outcome.Method);
         foreach (var n in outcome.Notes) env.Warn(n);
         if (!string.IsNullOrEmpty(outcome.UiaError)) env.With("uiaError", outcome.UiaError);
@@ -690,8 +690,7 @@ public static class Commands
         env.Method = outcome.Method;
         env.Delivered = outcome.Delivered;
         env.Ok = outcome.Delivered;
-        env.FrontAppPreserved = safety.FrontAppPreserved();
-        env.PhysicalCursorPreserved = safety.CursorPreserved();
+        Common.RecordInput(ctx.Args.Str("task-id"), env, safety, rec, win, outcome.DispatchMs, null);
         env.With("combo", combo).With("session", rec?.Id);
         if (!outcome.Delivered) env.FailureReason = outcome.FailureReason;
 
@@ -716,8 +715,7 @@ public static class Commands
         env.Method = outcome.Method;
         env.Delivered = outcome.Delivered;
         env.Ok = outcome.Delivered;
-        env.FrontAppPreserved = safety.FrontAppPreserved();
-        env.PhysicalCursorPreserved = safety.CursorPreserved();
+        Common.RecordInput(ctx.Args.Str("task-id"), env, safety, rec, win, outcome.DispatchMs, null);
         env.With("dy", dy).With("session", rec?.Id);
         if (!outcome.Delivered) env.FailureReason = outcome.FailureReason;
         foreach (var n in outcome.Notes) env.Warn(n);
@@ -1050,7 +1048,7 @@ public static class Commands
                 ["endToEndP50"] = Math.Round(Percentile.P50(g.Select(r => Num(r, "endToEndMs"))), 2),
                 ["endToEndP95"] = Math.Round(Percentile.P95(g.Select(r => Num(r, "endToEndMs"))), 2),
                 ["verifyP50"] = Math.Round(Percentile.P50(g.Select(r => Num(r, "verifyMs"))), 2),
-                ["successRate"] = Math.Round(g.Count(r => r.TryGetValue("ok", out var o) && o is true) / (double)g.Count(), 3),
+                ["successRate"] = Math.Round(g.Count(r => r.TryGetValue("ok", out var o) && o is System.Text.Json.JsonElement { ValueKind: System.Text.Json.JsonValueKind.True }) / (double)g.Count(), 3),
             }).ToList();
 
         ctx.EmitObject(new { ok = true, count = rows.Count, stats = byAction });
@@ -1066,7 +1064,7 @@ public static class Commands
         Thread.Sleep(200);
     }
 
-    private static void GhostFeedback(SessionRecord? rec, WindowInfo win, int screenX, int screenY)
+    internal static void GhostFeedback(SessionRecord? rec, WindowInfo win, int screenX, int screenY)
     {
         if (rec == null || !rec.Ghost) return;
         try
@@ -1079,8 +1077,8 @@ public static class Commands
             // 后续操作静默降级（无视觉反馈），绝不为了画个光标去新建顶层窗口。
             var relX = screenX - win.Frame.Left;
             var relY = screenY - win.Frame.Top;
-            GhostClient.Send(rec.GhostPipe, new { op = "move", x = relX, y = relY }, 200);
-            GhostClient.Send(rec.GhostPipe, new { op = "click" }, 200);
+            if (GhostClient.Send(rec.GhostPipe, new { op = "move", x = relX, y = relY }, 50).Ok)
+                GhostClient.Send(rec.GhostPipe, new { op = "click" }, 50);
         }
         catch
         {

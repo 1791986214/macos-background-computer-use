@@ -331,3 +331,16 @@ Windows 对应手段：`windows --app X`（z 序与几何）、`session state`�
 - 安装：`docs/installation.md`（macOS）/ `docs/windows-installation.md`（Windows）
 - 能力矩阵：`docs/capability-matrix.md`（macOS）/ `docs/windows-capability-matrix.md`（Windows）
 - 跨平台契约：`contract/README.md`（动作、结果、验证口径的唯一权威定义）
+
+### Windows 连续截图与后台点击
+
+需要从截图定位时，先用 `wbcu.exe attach --app <pid> --new --json` 取得会话，再调用一次 `wbcu.exe capture --id <id> --json` 启动 Worker。发布包中同目录的 `wbcuf.exe stdio` 可以保持运行。向它的标准输入逐行写入 UTF-8 JSON 字符串数组，每行读回一个 JSON 对象。
+
+```jsonl
+["capture","--id","<id>","--out","frame.png"]
+["click","--id","<id>","--screenshot-id","<data.screenshotId>","--x","82","--y","70","--task-id","<task>"]
+```
+
+打开刚写出的 PNG，按原始截图像素定位。每个截图标识最多消费一次，有效期为 30 秒。再次截图、窗口位置或尺寸变化后请重新定位。旧版 Worker 或无法可靠对应像素的降级截图可能没有标识，此时可以用 `wbcu.exe inspect` 定位 UIA 元素。点击结果中的 `delivered` 表示投递结果。再抓图或使用 `verify` 核对界面变化。收到 `outcome_unknown` 时先核对当前界面。任务结束后关闭标准输入，并用 `wbcu.exe session end --id <id> --json` 收尾。
+
+Windows 输入回执包含操作编号和前后台、鼠标位置的前后采样。可用 `--task-id` 在同一任务内关联 `%LOCALAPPDATA%\wbcu\perf.jsonl` 中的记录。

@@ -37,6 +37,8 @@ echo "== 编译 + 单元测试 =="
 echo "== 发布 $RID =="
 "$DOTNET" publish "$ROOT/src-windows/Wbcu.Windows/Wbcu.Windows.csproj" \
   -c Release -r "$RID" --self-contained false -o "$STAGE" --nologo -v q
+"$DOTNET" publish "$ROOT/src-windows/Wbcu.Fast/Wbcu.Fast.csproj" \
+  -c Release -r "$RID" --self-contained false -o "$STAGE" --nologo -v q
 "$DOTNET" publish "$ROOT/src-windows/Wbcu.TestApp.Win32/Wbcu.TestApp.Win32.csproj" \
   -c Release -r "$RID" -o "$STAGE/testapps" --nologo -v q
 "$DOTNET" publish "$ROOT/src-windows/Wbcu.TestApp/Wbcu.TestApp.csproj" \

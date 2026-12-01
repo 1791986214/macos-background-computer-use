@@ -49,6 +49,7 @@ internal sealed class LiveCapture : IDisposable
     private long _lastReadbackMs;
     private long _lastAccessMs = Environment.TickCount64;
     private int _frameCount;
+    private long _inputStampMs = -1;
     private int _droppedByThrottle;
     private string? _lastError;
     private Thread? _pump;
@@ -243,12 +244,17 @@ internal sealed class LiveCapture : IDisposable
         return null;
     }
 
+    public void InvalidateBeforeInput()
+    {
+        lock (_gate) _inputStampMs = Environment.TickCount64;
+    }
+
     private bool TryTakeFresh(int maxAgeMs, out CaptureResult result)
     {
         lock (_gate)
         {
             var age = Environment.TickCount64 - _stampMs;
-            if (_frameCount > 0 && _latest.Length > 0 && age <= maxAgeMs)
+            if (_frameCount > 0 && _latest.Length > 0 && age <= maxAgeMs && _stampMs > _inputStampMs)
             {
                 result = BuildResult(age, stale: false);
                 return true;
@@ -284,7 +290,7 @@ internal sealed class LiveCapture : IDisposable
             FrameAgeMs = ageMs,
             CaptureGeneration = Generation,
             IsStale = stale,
-            Dpi = 96,
+            Dpi = (int)Native.GetDpiForWindow(_hwnd),
         };
         r.Warnings.Add($"持久会话 #{_frameCount} 帧，帧龄 {ageMs}ms，generation={Generation}");
         return r;
@@ -354,6 +360,12 @@ internal static class LiveCaptureRegistry
             error = ex.GetType().Name + ": " + ex.Message + " @ " + hint;
             return null;
         }
+    }
+
+    public static void InvalidateBeforeInput(IntPtr hwnd)
+    {
+        lock (Gate)
+            if (Map.TryGetValue(hwnd, out var live)) live.InvalidateBeforeInput();
     }
 
     public static void Drop(IntPtr hwnd)

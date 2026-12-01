@@ -14,43 +14,39 @@ namespace Wbcu.Windows.Input;
 /// </summary>
 public sealed class SafetySnapshot
 {
-    public IntPtr Foreground { get; private set; }
-    public Native.POINT Cursor { get; private set; }
-    public long LastInputAgeMs { get; private set; }
+    private IntPtr Foreground { get; init; }
+    private Native.POINT? Cursor { get; init; }
+    private long LastInputAgeMs { get; init; }
 
-    public static SafetySnapshot Take()
+    public static SafetySnapshot Take() => new()
     {
-        Native.GetCursorPos(out var pt);
-        return new SafetySnapshot
+        Foreground = Native.GetForegroundWindow(),
+        Cursor = Native.GetCursorPos(out var point) ? point : null,
+        LastInputAgeMs = Native.LastInputAgeMs(),
+    };
+
+    public Dictionary<string, object?> Compare(SafetySnapshot after, Wbcu.Contract.ResultEnvelope result)
+    {
+        result.FrontAppPreserved = Foreground == IntPtr.Zero || after.Foreground == IntPtr.Zero
+            ? null : Foreground == after.Foreground;
+        result.PhysicalCursorPreserved = Cursor is { } a && after.Cursor is { } b
+            ? a.X == b.X && a.Y == b.Y : null;
+
+        return new()
         {
-            Foreground = Native.GetForegroundWindow(),
-            Cursor = pt,
-            LastInputAgeMs = Native.LastInputAgeMs(),
+            ["foregroundBefore"] = Handle(Foreground),
+            ["foregroundAfter"] = Handle(after.Foreground),
+            ["cursorBefore"] = Coordinates(Cursor),
+            ["cursorAfter"] = Coordinates(after.Cursor),
+            ["lastInputAgeMs"] = LastInputAgeMs < 0 ? null : LastInputAgeMs,
+            ["frontAppPreserved"] = result.FrontAppPreserved,
+            ["physicalCursorPreserved"] = result.PhysicalCursorPreserved,
         };
     }
 
-    /// <summary>前台窗口有没有被顶掉。</summary>
-    public bool FrontAppPreserved()
-    {
-        var now = Native.GetForegroundWindow();
-        return now == Foreground;
-    }
+    private static string? Handle(IntPtr hwnd) => hwnd == IntPtr.Zero ? null : $"0x{hwnd:X}";
+    private static int[]? Coordinates(Native.POINT? pt) => pt is { } p ? new[] { p.X, p.Y } : null;
 
-    /// <summary>真实鼠标位置有没有被挪动（容差 0：我们连 1px 都不该动）。</summary>
-    public bool CursorPreserved()
-    {
-        Native.GetCursorPos(out var now);
-        return now.X == Cursor.X && now.Y == Cursor.Y;
-    }
-
-    public Dictionary<string, object?> ToJson(bool? frontPreserved, bool? cursorPreserved) => new()
-    {
-        ["foregroundBefore"] = "0x" + Foreground.ToInt64().ToString("X"),
-        ["cursorBefore"] = new[] { Cursor.X, Cursor.Y },
-        ["lastInputAgeMs"] = LastInputAgeMs,
-        ["frontAppPreserved"] = frontPreserved,
-        ["physicalCursorPreserved"] = cursorPreserved,
-    };
 }
 
 /// <summary>
@@ -111,10 +107,11 @@ public static class GlobalInput
     /// 也不会替调用方去点，避免"以为在输入框里打字、实际敲到了别的窗口"。
     /// 会占用用户的键盘输入流，只能在显式授权（--allow-global）下使用。
     /// </summary>
-    public static bool TypeText(string text)
+    public static bool TypeText(IntPtr windowHwnd, string text)
     {
         foreach (var ch in text)
         {
+            if (Native.GetForegroundWindow() != windowHwnd) return false;
             var inputs = new INPUT[2];
 
             inputs[0].type = INPUT_KEYBOARD;

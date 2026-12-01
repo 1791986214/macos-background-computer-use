@@ -2,7 +2,12 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
+using Wbcu.Contract;
 using Wbcu.Windows.Capture;
+using Wbcu.Windows.Discovery;
+using Wbcu.Windows.Input;
+using Wbcu.Windows.Session;
+using Wbcu.Windows.Win32;
 
 namespace Wbcu.Windows.Worker;
 
@@ -157,6 +162,54 @@ public static class WorkerDaemon
         catch { }
     }
 
+    // Accessed only inside EngineGate. A new observation supersedes the previous one for this window.
+    private sealed record Observation(string Id, string Session, int Pid, Native.RECT Frame, bool OuterFrame, int Dpi, long Ticks);
+    private static readonly Dictionary<IntPtr, Observation> Observations = new();
+
+    private static bool ValidSessionId(string? id) =>
+        id is { Length: > 0 and <= 100 } && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+
+    private static Dictionary<string, object?> Click(JsonElement req)
+    {
+        var id = req.GetProperty("session").GetString();
+        if (!ValidSessionId(id)) return Fail("bad_args", "需要有效的会话 id");
+        var (session, win) = SessionStore.Require(id);
+        if (!Observations.TryGetValue(win.Hwnd, out var observed) ||
+            observed.Session != id || observed.Pid != win.Pid ||
+            req.GetProperty("screenshotId").GetString() != observed.Id)
+            return Fail("stale_screenshot", "截图不属于当前窗口会话，或已经使用");
+
+        Observations.Remove(win.Hwnd);
+        var frame = WindowEnumerator.FrameOf(win.Hwnd);
+        if (observed.OuterFrame && !Native.GetWindowRect(win.Hwnd, out frame)) return Fail("stale_screenshot", "无法读取窗口边界");
+        if (Stopwatch.GetElapsedTime(observed.Ticks).TotalSeconds > 30 ||
+            win.Minimized || !win.Visible || !frame.Equals(observed.Frame) || win.Dpi != observed.Dpi)
+            return Fail("stale_screenshot", "窗口状态已变化或截图已过期");
+        var x = req.GetProperty("x").GetInt32();
+        var y = req.GetProperty("y").GetInt32();
+        if (x < 0 || y < 0 || x >= frame.Width || y >= frame.Height)
+            return Fail("bad_args", "点击位置在截图之外");
+
+        var before = SafetySnapshot.Take();
+        var sw = Stopwatch.StartNew();
+        var outcome = TargetedInput.ClickAt(win.Hwnd, frame.Left + x, frame.Top + y, allowGlobal: false);
+        if (outcome.Delivered)
+        {
+            LiveCaptureRegistry.InvalidateBeforeInput(win.Hwnd);
+            Commands.Commands.GhostFeedback(session, win, frame.Left + x, frame.Top + y);
+        }
+        var result = ResultEnvelope.Success(Actions.Click);
+        result.Ok = outcome.Ok;
+        result.Delivered = outcome.Delivered;
+        result.Method = outcome.Method;
+        result.FailureReason = outcome.Ok ? null : outcome.FailureReason;
+        result.ElapsedMs = sw.Elapsed.TotalMilliseconds;
+        result.With("session", id).With("screenshotId", observed.Id);
+        var taskId = req.TryGetProperty("taskId", out var t) ? t.GetString() : null;
+        Commands.Common.RecordInput(taskId, result, before, session, win, outcome.DispatchMs, null);
+        return Json.Deserialize<Dictionary<string, object?>>(result.ToJson())!;
+    }
+
     private static Dictionary<string, object?> Dispatch(JsonElement req)
     {
         var op = req.TryGetProperty("op", out var o) ? o.GetString() ?? "" : "";
@@ -181,12 +234,25 @@ public static class WorkerDaemon
                     ["workingSetMB"] = Math.Round(Environment.WorkingSet / 1048576.0, 1),
                 });
 
+            case "click":
+                return Click(req);
+
             case "capture":
             {
                 var hwnd = ParseHwnd(req.TryGetProperty("hwnd", out var h) ? h.GetString() : null);
                 if (hwnd == IntPtr.Zero)
                     return Fail("bad_args", "需要 hwnd");
 
+                var id = req.TryGetProperty("session", out var sid) ? sid.GetString() : null;
+                WindowInfo? win = null;
+                if (id != null)
+                {
+                    if (!ValidSessionId(id)) return Fail("bad_args", "会话 id 无效");
+                    win = SessionStore.Require(id).Window;
+                    if (win.Hwnd != hwnd) return Fail("session_stale", "窗口与会话不匹配");
+                }
+                var hasOuterFrame = Native.GetWindowRect(hwnd, out var outerFrame);
+                Observations.Remove(hwnd);
                 var sw = Stopwatch.StartNew();
                 var result = WindowCapture.Capture(hwnd);
                 sw.Stop();
@@ -210,7 +276,8 @@ public static class WorkerDaemon
                     ["isStale"] = result.IsStale,
                 };
 
-                if (req.TryGetProperty("out", out var outp) && outp.GetString() is { Length: > 0 } path)
+                string? writeFailure = null;
+                if (result.Ok && req.TryGetProperty("out", out var outp) && outp.GetString() is { Length: > 0 } path)
                 {
                     try
                     {
@@ -220,21 +287,36 @@ public static class WorkerDaemon
                         File.WriteAllBytes(path, png);
                         data["out"] = path;
                         data["bytes"] = png.Length;
+                        var useOuter = hasOuterFrame && outerFrame.Width == result.Width && outerFrame.Height == result.Height;
+                        var frame = useOuter ? outerFrame : win?.Frame ?? default;
+                        if (win != null && !result.IsStale && result.TargetPid == win.Pid &&
+                            frame.Width == result.Width && frame.Height == result.Height &&
+                            win.Frame.Equals(WindowEnumerator.FrameOf(hwnd)) &&
+                            (!useOuter || (Native.GetWindowRect(hwnd, out var current) && outerFrame.Equals(current))))
+                        {
+                            if (Observations.Count >= 128)
+                                Observations.Remove(Observations.MinBy(pair => pair.Value.Ticks).Key);
+                            var observation = new Observation(Guid.NewGuid().ToString("N"), id!, win.Pid,
+                                frame, useOuter, win.Dpi, Stopwatch.GetTimestamp());
+                            Observations[hwnd] = observation;
+                            data["screenshotId"] = observation.Id;
+                        }
                     }
                     catch (Exception ex)
                     {
-                        data["writeError"] = ex.GetType().Name + ": " + ex.Message;
+                        writeFailure = ex.GetType().Name + ": " + ex.Message;
                     }
                 }
 
                 var reply = new Dictionary<string, object?>
                 {
-                    ["ok"] = result.Ok,
+                    ["ok"] = result.Ok && writeFailure == null,
                     ["method"] = result.Method,
                     ["data"] = data,
                 };
                 if (result.Warnings.Count > 0) reply["warnings"] = result.Warnings.ToArray();
                 if (!result.Ok) reply["failureReason"] = result.Failure;
+                if (writeFailure != null) reply["failureReason"] = "PNG 写入失败：" + writeFailure;
                 return reply;
             }
 

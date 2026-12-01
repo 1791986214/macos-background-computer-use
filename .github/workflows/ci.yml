@@ -104,6 +104,9 @@ jobs:
         run: |
           dotnet publish src-windows/Wbcu.Windows/Wbcu.Windows.csproj -c Release -r win-x64 `
             --self-contained false -o dist/win-x64 --nologo
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet publish src-windows/Wbcu.Fast/Wbcu.Fast.csproj -c Release -r win-x64 `
+            --self-contained false -o dist/win-x64 --nologo
 
       - name: 引擎自检（信息性）
         # 故意不设为阻塞：runner 的会话不保证是交互式桌面，

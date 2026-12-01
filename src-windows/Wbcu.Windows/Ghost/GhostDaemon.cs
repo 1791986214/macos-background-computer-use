@@ -16,7 +16,6 @@ namespace Wbcu.Windows.Ghost;
 ///   WS_EX_TRANSPARENT —— 鼠标命中穿透，用户点不到它
 ///   WS_EX_NOACTIVATE  —— 点击不激活，绝不抢前台
 ///   WS_EX_TOOLWINDOW  —— 不出现在 Alt+Tab / 任务栏
-///   WS_EX_TOPMOST     —— 浮在常规窗口之上（但不会激活任何东西）
 ///
 /// 它只是"显示"。真实点击由引擎的 TargetedInput 负责，
 /// 这里的动画永远不会影响一次操作的成功判定。
@@ -43,6 +42,8 @@ public sealed class GhostDaemon
     private readonly GhostState _state = new();
 
     private LayeredOverlay? _overlay;
+    private byte[]? _cursorPixels;
+    private int _cursorSize;
 
     private GhostDaemon(string pipeName, string hwndHex, string sessionId)
     {
@@ -123,7 +124,7 @@ public sealed class GhostDaemon
             try
             {
                 using var server = new NamedPipeServerStream(_pipeName, PipeDirection.InOut, 1,
-                    PipeTransmissionMode.Byte, PipeOptions.None);
+                    PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly);
                 server.WaitForConnection();
 
                 using var reader = new StreamReader(server, new UTF8Encoding(false), false, 4096, leaveOpen: true);
@@ -254,13 +255,22 @@ public sealed class GhostDaemon
 
         _state.Scale = s;
         // 位图与窗口尺寸都由 SizePx 推导；下一帧 SetPixels/Present 会自动按新尺寸重建。
-        Render();
     }
 
     private void Render(long clickStart = 0)
     {
         if (_overlay == null) return;
 
+        if (!Native.IsWindow(_targetHwnd))
+        {
+            Native.PostQuitMessage(0);
+            return;
+        }
+        if (!Native.IsWindowVisible(_targetHwnd) || Native.IsIconic(_targetHwnd))
+        {
+            _overlay.Hide();
+            return;
+        }
         var size = _state.SizePx;
 
         // 目标窗口还在就跟随（窗口移动/缩放时光标一起动）
@@ -276,7 +286,12 @@ public sealed class GhostDaemon
             _state.Alpha = onTop ? 235 : 70;
         }
 
-        var cursor = CursorRaster.RenderCursor(size);
+        if (_cursorPixels == null || _cursorSize != size)
+        {
+            _cursorPixels = CursorRaster.RenderCursor(size);
+            _cursorSize = size;
+        }
+        var cursor = _cursorPixels;
         if (clickStart > 0)
         {
             var progress = Math.Clamp(
@@ -292,10 +307,12 @@ public sealed class GhostDaemon
 
         // Z 序绑定：把覆盖层插到目标窗口正上方一层（SWP_NOACTIVATE 不抢焦点）。
         // 目标窗口在后台时，覆盖层也待在后台，不会浮到用户前台软件上面。
-        if (_targetHwnd != IntPtr.Zero && Native.IsWindow(_targetHwnd))
+        var previous = Native.GetWindow(_targetHwnd, Native.GW_HWNDPREV);
+        if (previous != _overlay.Hwnd || !Native.IsWindowVisible(_overlay.Hwnd))
         {
-            Native.SetWindowPos(_overlay.Hwnd, _targetHwnd, 0, 0, 0, 0,
-                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+            var flags = Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW;
+            if (previous == _overlay.Hwnd) flags |= Native.SWP_NOZORDER;
+            Native.SetWindowPos(_overlay.Hwnd, previous, 0, 0, 0, 0, flags);
         }
 
         _overlay.SetPixels(cursor, size, size);
@@ -397,7 +414,6 @@ public sealed class LayeredOverlay : IDisposable
 
         if (!CreateDib(sizePx)) return false;
 
-        Native.ShowWindow(_hwnd, Native.SW_SHOWNOACTIVATE);
         return true;
     }
 

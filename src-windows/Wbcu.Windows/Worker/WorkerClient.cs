@@ -68,6 +68,17 @@ public static class WorkerClient
                 var p = Process.Start(psi);
                 if (p == null) return false;
 
+                // 必须读空：重定向了 stdout/stderr 却不读，worker 一旦输出就会因管道缓冲写满而卡死。
+                // 与 DetachedProcess 同一套约定。
+                try
+                {
+                    p.OutputDataReceived += static (_, _) => { };
+                    p.ErrorDataReceived += static (_, _) => { };
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+                }
+                catch { }
+
                 // 给 Worker 一点启动时间（.NET 冷启动 ~800ms），探测超时放宽到 400ms：
                 // 首次连接要等 JIT 完成，40ms 的探测窗口会一直判定"不在"，然后白白回落到本地执行。
                 var sw = Stopwatch.StartNew();

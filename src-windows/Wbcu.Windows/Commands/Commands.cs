@@ -1071,11 +1071,16 @@ public static class Commands
         if (rec == null || !rec.Ghost) return;
         try
         {
-            EnsureGhost(rec, win);
+            // 只发送，不重启 daemon。
+            //
+            // v0.6.6 及以前的 EnsureGhost 会在 daemon 不在时现场 Start 一个新进程：
+            // 每次 click 都可能重建一个 WS_EX_TOPMOST 覆盖层窗口，这正是「每次工具响应
+            // 都影响用户前台」的直接来源之一。daemon 应只在 attach 时启动一次，
+            // 后续操作静默降级（无视觉反馈），绝不为了画个光标去新建顶层窗口。
             var relX = screenX - win.Frame.Left;
             var relY = screenY - win.Frame.Top;
-            GhostClient.Send(rec.GhostPipe, new { op = "move", x = relX, y = relY }, 400);
-            GhostClient.Send(rec.GhostPipe, new { op = "click" }, 400);
+            GhostClient.Send(rec.GhostPipe, new { op = "move", x = relX, y = relY }, 200);
+            GhostClient.Send(rec.GhostPipe, new { op = "click" }, 200);
         }
         catch
         {

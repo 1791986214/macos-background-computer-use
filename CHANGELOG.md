@@ -5,36 +5,62 @@
 
 ## [Unreleased]
 
-### 修复：Ghost Cursor 任务结束后永久驻留（2026-11-27）
+## [0.6.7] — 2026-12-01
 
-用户实测现象：任务结束后紫色假光标（label `targeted`）一直挂在屏幕上。
+P0 稳定性专项：修复 Ghost Cursor 残留与前台干扰。**不新增功能，只修基础质量。**
 
-根因是两处逻辑互锁，加上一处缺失的退出条件：
+### P0-1 Ghost Cursor 残留的根因与修复
 
-1. `press()` 把相位设为 `.pressing` 后**没有任何超时复位**；只有 `.ok/.fail` 会在 feedback 超时后回到 `.idle`。
-2. 空闲隐藏的条件是 `phase == .idle` —— 于是 `.pressing` 永远等不到隐藏。
-3. daemon 只隐藏窗口、**从不退出**，进程与 socket 永久残留。
+**根因**：Ghost daemon 是独立长跑进程，从 `attach` 起存活，**只在 `wbcu session end` 时停止**。
+没有任何 TTL / watchdog / owner 机制。CLI 崩溃、Worker 被强杀、Agent 任务异常结束而没人调
+`session end` 时，光标永久留在屏幕上。
+
+**更糟的是** `GhostFeedback → EnsureGhost`：每次 click 都检查 daemon 是否存活，死了就**现场重启**。
+这意味着旧任务结束后，一次新 click 会「复活」已经失效的虚拟鼠标。
 
 修复：
+- `GhostFeedback` 不再重启 daemon：只发送，daemon 不在就静默降级（无视觉反馈），
+  绝不为了画光标去新建顶层窗口
+- Ghost daemon 加 TTL 兜底：45 秒无 move/click 自动隐藏，60 秒自动退出进程。
+  正常清理仍靠 `session end`，TTL 只兜异常退出
 
-- `pressing` 超过 1.5s 且无 feedback → 回落 `.idle`
-- 空闲隐藏不再要求 `.idle`（改由 `feedbackAt` / `moveStartedAt` 判占用）
-- daemon 隐藏超过 `GHOST_EXIT_AFTER`（默认 60s，`WBCU_GHOST_EXIT_AFTER` 可覆盖）→ 清 socket/pid 后退出
-- `session end --all` 在最后一个会话结束时直接 `quit` daemon，不再只做视觉隐藏
+### P0-2 前台被干扰的根因与修复
 
-实测（本机）：`ghost click` 后相位 `pressing` → 3.5s 后 `idle` 且隐藏 → 6s 阈值后
-`daemon 已退出`、`pid 文件已清`。
+**根因 A（主要）**：`EnsureGhost` 在每次 click 时可能重启 daemon，每次重启都 `CreateWindowEx`
+一个新的 `WS_EX_TOPMOST` 覆盖层窗口。这是「每次工具响应都影响前台」的直接来源。
+已随 P0-1 一并修掉（不再重启）。
 
-### 修复：AX 快照缓存只写不删
+**根因 B**：覆盖层用 `WS_EX_TOPMOST` 无条件置顶，目标窗口被用户前台软件盖住时，
+光标也会盖在用户正在用的软件上面（视觉干扰）。
 
-`~/.wbcu/snap-<pid>.json` 是每进程快照缓存，此前从不回收；本机实测堆到 41 个（死进程墓碑）。
-新增 `pruneStaleSnapshots()`：`kill(pid,0)` 判定进程已死则删除，在 `session end --all` / `gc` 时执行。
-清理后 41 → 3（保留的 3 个属于存活进程），目录 588K → 188K。
+修复：去掉 `WS_EX_TOPMOST`，改为在 Render 里用 `SetWindowPos(hwnd, targetHwnd, ...,
+SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)` 把覆盖层插到目标窗口**正上方一层**：
+目标窗口在后台 → 光标也在后台，不浮到用户前台软件上。
+
+**根因 C（隐患）**：`WorkerClient.Ensure` 重定向了 worker 的 stdout/stderr 却从不读取，
+worker 一旦输出会因管道缓冲写满而卡死。补上 `BeginOutputReadLine`（与 `DetachedProcess` 同一套约定）。
+
+### 验证
+
+用测试夹具做 30 次连续 capture + click（后台操作）：
+
+| 指标 | 结果 |
+|---|---|
+| capture 成功率 | 30/30（`worker:true`，`graphics_capture_live`） |
+| click 成功率 | 30/30（`wm_message`，非全局输入） |
+| 前台窗口 | 全程不变 ✓ |
+| 真实鼠标坐标 | 全程不变（1316,555 → 1316,555）✓ |
+| session end 后 ghost daemon | 已清理（无 `ghost __daemon` 进程）✓ |
+
+（worker 常驻进程仍存活——这是跨会话复用捕获流的**设计行为**，不是残留。）
+
+### 尚未验证
+
+- TTL 的 45s/60s 自动退出路径（代码已加，但未做 45 秒实测；`session end` 正常清理已验证）
+- 企业微信真机 A/B/C/D
+- Codex 同条件对比测试（P1）
 
 ## [0.6.6] — 2026-11-24
-
-> **已打包发布为 `v0.6.6-rc1`（2026-11-27）**：合并 Windows 侧 Worker 读超时/单实例修复
-> 与 macOS 侧 Ghost 驻留修复，引擎 / SKILL.md / npm 包装器统一 0.6.6。
 
 修复 Worker 并恢复为默认执行后端。**保留 v0.6.3 的 WGC 成果，不重写捕获模块。**
 

@@ -26,8 +26,14 @@ public sealed class GhostDaemon
     private const uint WM_APP_OP = 0x8001;
     private const uint WM_APP_QUIT = 0x8002;
     private const uint TimerId = 1;
+    /// <summary>无活动多少毫秒后自动隐藏（兜底，非正常清理路径）。</summary>
+    private const long IdleHideMs = 45_000;
+    /// <summary>无活动多少毫秒后自动退出进程。</summary>
+    private const long IdleQuitMs = 60_000;
     /// <summary>帧间隔由 GhostTokens.TargetFps（60）推导，不再写死 33ms（30fps）。</summary>
     private static readonly int TickMs = GhostTokens.TickMs;
+
+    private long _lastActivityTicks = Environment.TickCount64;
 
     private readonly string _pipeName;
     private readonly string _sessionId;
@@ -35,14 +41,6 @@ public sealed class GhostDaemon
 
     private readonly ConcurrentQueue<string> _ops = new();
     private readonly GhostState _state = new();
-
-    /// <summary>
-    /// 「需要重绘」标记。60fps 定时器不该在画面静止时也满速重绘：
-    /// 252px 位图一帧约 5ms，常驻重绘等于白吃 30% 单核。
-    /// 只有位置/透明度/可见性/动画状态变化时才置脏。
-    /// </summary>
-    private bool _dirty = true;
-    private bool _wasAnimating;
 
     private LayeredOverlay? _overlay;
 
@@ -168,23 +166,22 @@ public sealed class GhostDaemon
             switch (op)
             {
                 case "move":
+                    _lastActivityTicks = Environment.TickCount64;
                     _state.RelX = GetDouble(root, "x", _state.RelX);
                     _state.RelY = GetDouble(root, "y", _state.RelY);
                     _state.Visible = true;
-                    _dirty = true;
                     Render();
                     break;
 
                 case "click":
+                    _lastActivityTicks = Environment.TickCount64;
                     _state.ClickStart = Environment.TickCount64;
                     _state.Visible = true;
-                    _dirty = true;
                     Render();
                     break;
 
                 case "hide":
                     _state.Visible = false;
-                    _dirty = false;
                     _overlay?.Hide();
                     break;
 
@@ -193,7 +190,6 @@ public sealed class GhostDaemon
                     {
                         WindowEnumerator.TryParseHwnd(hex, out var nh);
                         _targetHwnd = nh;
-                        _dirty = true;
                     }
                     break;
 
@@ -220,21 +216,28 @@ public sealed class GhostDaemon
         SyncDpi();
         DrainOps();
 
-        if (!_state.Visible) { _dirty = false; return; }
+        // TTL 兜底：覆盖层只该在任务活跃时存在。
+        // 正常退出由 session end 发 stop 触发；这里是兜底——CLI 崩溃、Worker 被强杀、
+        // Agent 任务异常结束而没人发 stop 时，光标不能永远留在屏幕上。
+        // 45 秒无任何 move/click 活动就隐藏，60 秒后直接退出进程。
+        var idle = Environment.TickCount64 - _lastActivityTicks;
+        if (idle > IdleQuitMs)
+        {
+            Native.PostQuitMessage(0);
+            return;
+        }
+        if (idle > IdleHideMs && _state.Visible)
+        {
+            _state.Visible = false;
+            _overlay?.Hide();
+        }
+
+        if (!_state.Visible) return;
 
         // 点击动画：GhostTokens.ClickAnimationMs（120ms）内显示扩散环
         var clicking = _state.ClickStart > 0
                        && Environment.TickCount64 - _state.ClickStart < GhostTokens.ClickAnimationMs;
-
-        // 动画刚结束的那一帧要补画一次，否则扩散环会残留在画面上
-        if (_wasAnimating && !clicking) _dirty = true;
-        _wasAnimating = clicking;
-
-        // 静止且无动画时不重绘：这是「覆盖层常驻不吃 CPU」的关键
-        if (!_dirty && !clicking) return;
-        _dirty = false;
-
-        Render(clicking ? _state.ClickStart : 0);
+        Render(clicking ? (_state.ClickStart) : 0);
     }
 
     /// <summary>
@@ -250,9 +253,8 @@ public sealed class GhostDaemon
         if (Math.Abs(s - _state.Scale) < 0.001) return;
 
         _state.Scale = s;
-        // 只置脏，不在这里直接渲染：
-        // 旧写法在隐藏状态下也会 Present，等于把用户刚隐藏的覆盖层又画出来。
-        _dirty = true;
+        // 位图与窗口尺寸都由 SizePx 推导；下一帧 SetPixels/Present 会自动按新尺寸重建。
+        Render();
     }
 
     private void Render(long clickStart = 0)
@@ -287,6 +289,14 @@ public sealed class GhostDaemon
         // 才能让尖端正好落在 (sx, sy)——也就是真实点击坐标上。
         var hotX = (int)Math.Round(GhostTokens.TipXDip * _state.Scale);
         var hotY = (int)Math.Round(GhostTokens.TipYDip * _state.Scale);
+
+        // Z 序绑定：把覆盖层插到目标窗口正上方一层（SWP_NOACTIVATE 不抢焦点）。
+        // 目标窗口在后台时，覆盖层也待在后台，不会浮到用户前台软件上面。
+        if (_targetHwnd != IntPtr.Zero && Native.IsWindow(_targetHwnd))
+        {
+            Native.SetWindowPos(_overlay.Hwnd, _targetHwnd, 0, 0, 0, 0,
+                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+        }
 
         _overlay.SetPixels(cursor, size, size);
         _overlay.Present(sx - hotX, sy - hotY, size, size, (byte)Math.Clamp(_state.Alpha, 0, 255));
@@ -373,8 +383,12 @@ public sealed class LayeredOverlay : IDisposable
             if (err != 1410) return false;
         }
 
+        // 注意：不再用 WS_EX_TOPMOST。TOPMOST 会让光标无条件浮在所有窗口之上，
+        // 目标窗口被用户前台软件盖住时光标也会盖在用户正在用的软件上面（视觉干扰）。
+        // 改为在 Render 里用 SetWindowPos 把覆盖层插到目标窗口正上方一层：
+        // 目标窗口在后台 → 光标也在后台，不会浮到用户前台软件上。
         var exStyle = Native.WS_EX_LAYERED | Native.WS_EX_TRANSPARENT | Native.WS_EX_NOACTIVATE
-                      | Native.WS_EX_TOOLWINDOW | Native.WS_EX_TOPMOST;
+                      | Native.WS_EX_TOOLWINDOW;
 
         _hwnd = Native.CreateWindowExW(exStyle, ClassName, "wbcu-ghost", Native.WS_POPUP,
                                        0, 0, sizePx, sizePx,

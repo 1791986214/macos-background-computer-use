@@ -13,7 +13,7 @@ agent_created: true
 >
 > - Windows 专属命令一律写成 `wbcu.exe <cmd>`（如 `wbcu.exe capture`、`wbcu.exe worker`）
 > - macOS 命令写 `wbcu <cmd>`（如 `wbcu session capture`、`wbcu shot`）
-> - 不要写不带平台限定的 `wbcu capture` —— macOS 没有这个顶层命令，
+> - 也不要写出「wbcu + capture」这种不带平台限定的组合 —— macOS 没有该顶层命令，
 >   `wbcu doctor` 的 `skill_commands` 会直接判不一致，CI 也会红。
 
 给 WorkBuddy 的第三只手：在后台操作**别的**应用，而用户可以继续用鼠标和键盘。

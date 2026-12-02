@@ -20,7 +20,7 @@ struct Args {
         while i < argv.count {
             let t = argv[i]
             if t.hasPrefix("--") {
-                var key = String(t.dropFirst(2))
+                let key = String(t.dropFirst(2))
                 if key.isEmpty { i += 1; continue }
                 if let eq = key.firstIndex(of: "=") {
                     opts[String(key[..<eq])] = String(key[key.index(after: eq)...])

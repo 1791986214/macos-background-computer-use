@@ -1,0 +1,16 @@
+#!/bin/bash
+DIR="$HOME/.local/share/wbcu"
+NODE="${WB_NODE:-}"
+if [ -z "$NODE" ] || [ ! -x "$NODE" ]; then NODE="$(command -v node 2>/dev/null || true)"; fi
+if [ -z "$NODE" ]; then
+  NODE="$(ls -d "$HOME"/.workbuddy/binaries/node/versions/*/bin/node 2>/dev/null | head -1)"
+fi
+if [ -z "$NODE" ]; then
+  echo "找不到 node（可设 WB_NODE 指向 node 可执行文件）" >&2
+  exit 1
+fi
+CHECK="${WBCU_SKILL_DIR:-$HOME/.workbuddy/skills/workbuddy-third-hand}/scripts/preflight.cjs"
+if [ -f "$CHECK" ]; then
+  "$NODE" "$CHECK" >&2 || true
+fi
+exec "$NODE" "$DIR/wbcu-mcp.mjs" "$@"

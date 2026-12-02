@@ -53,6 +53,11 @@ public sealed class UiaThread : IDisposable
         try
         {
             _uia = new CUIAutomation8();
+            // UIA's default can focus the element before Invoke or SetValue.
+            var options = (IUIAutomation2)_uia;
+            options.AutoSetFocus = 0;
+            if (options.AutoSetFocus != 0)
+                throw new InvalidOperationException("UI Automation did not disable automatic focus.");
         }
         catch (Exception ex)
         {

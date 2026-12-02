@@ -80,7 +80,7 @@ public static class Capabilities
 
         report.Add(CapabilityKeys.ExperienceMemory,
             FeatureStatus.Supported, "semantic selector only",
-            "只存 AutomationId/路径/名称；HWND 与坐标不进长期库");
+            "v2 仅保存版本标记、结构、计数与耗时；动作和状态标识只在当前验证中使用");
 
         report.Add(CapabilityKeys.ActivationTrace,
             FeatureStatus.Supported, "SetWinEventHook(EVENT_SYSTEM_FOREGROUND)",

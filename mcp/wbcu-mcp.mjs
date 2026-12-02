@@ -5,27 +5,86 @@
  * 把 wbcu 原生辅助进程包装成 MCP 工具，供 WorkBuddy Agent 调用。
  * 零依赖：手写 JSON-RPC 2.0 over stdio（Content-Length 帧不需要，MCP stdio 用换行分隔 JSON）。
  */
-import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
 const WBCU = process.env.WBCU_BIN || path.join(os.homedir(), '.local/bin/wbcu');
-const SERVER_INFO = { name: 'wbcu-computer-use', version: '0.2.0' };
+const SERVER_INFO = { name: 'wbcu-computer-use', version: '0.6.8' };
 const PROTOCOL = '2025-06-18';
 
 // ---------- 会话（持续捕获）状态 ----------
-const sessions = new Map(); // app -> { proc, startedAt, windowId }
+const streams = new Map(); // app -> stream child
+const ownedIds = new Set(); // Includes ended IDs so late requests cannot change scope.
+const pending = new Map();
+const sessionActions = ['start', 'list', 'state', 'capture', 'inspect', 'click', 'type', 'key', 'cursor', 'verify', 'end'];
+const ghostActions = ['start', 'move', 'click', 'hide', 'stop', 'status'];
+const expectationMatches = ['equals', 'contains', 'not_equals', 'changed', 'not_changed'];
+let commandQueue = Promise.resolve();
+const CLI_OUTPUT_LIMIT = 64 * 1024 * 1024;
+let instanceDir;
 
-function runWbcu(args, { timeoutMs = 30000 } = {}) {
-  const r = spawnSync(WBCU, args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 });
-  const out = (r.stdout || '').trim();
-  const err = (r.stderr || '').trim();
-  let json = null;
-  if (out.startsWith('{') || out.startsWith('[')) {
-    try { json = JSON.parse(out); } catch { /* 保留原始文本 */ }
-  }
-  return { code: r.status, out, err, json };
+function instancePath(name) {
+  // Darwin's Unix socket path limit rules out a long TMPDIR.
+  instanceDir ??= mkdtempSync('/tmp/wbcu-mcp-');
+  return path.join(instanceDir, name);
+}
+
+function nativeEnv(scope) {
+  return {
+    ...process.env,
+    ...(scope === 'owned' ? { WBCU_SESSION_DIR: instancePath('sessions') } : {}),
+    WBCU_GHOST_DIR: instancePath(scope),
+  };
+}
+
+function runWbcu(args, { timeoutMs = 30000, signal, env } = {}) {
+  if (signal?.aborted) return Promise.resolve({ code: null, out: '', err: '请求已取消', json: null });
+  return new Promise((resolve) => {
+    const proc = spawn(WBCU, args, { stdio: ['ignore', 'pipe', 'pipe'], env });
+    const output = [];
+    const diagnostics = [];
+    let bytes = 0;
+    let error;
+    const interrupt = (reason) => {
+      error ??= reason;
+      proc.kill('SIGKILL');
+    };
+    const abort = () => interrupt('请求已取消，动作可能已投递');
+    const timer = setTimeout(() => interrupt('wbcu 超时，动作可能已投递'), timeoutMs);
+    signal?.addEventListener('abort', abort, { once: true });
+    const collect = (chunks, chunk) => {
+      bytes += chunk.length;
+      if (bytes > CLI_OUTPUT_LIMIT) return interrupt('wbcu 输出超出 64 MiB');
+      chunks.push(chunk);
+    };
+    proc.stdout.on('data', (chunk) => collect(output, chunk));
+    proc.stderr.on('data', (chunk) => collect(diagnostics, chunk));
+    proc.once('error', (cause) => { error ??= cause.message; });
+    proc.once('close', (code, exitSignal) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      const out = Buffer.concat(output).toString('utf8').trim();
+      const err = error || Buffer.concat(diagnostics).toString('utf8').trim() || exitSignal || '';
+      let json = null;
+      try { json = JSON.parse(out); } catch { /* Keep the CLI diagnostics. */ }
+      resolve({ code: error ? null : code, out, err, json });
+    });
+  });
+}
+
+function option(key, value) {
+  // Swift Args accepts --key=value, including text beginning with "--".
+  return `--${key}=${value}`;
+}
+
+function validWindow(value) {
+  return Number.isInteger(value) && value > 0 && value <= 0xffffffff;
+}
+
+function validId(value) {
+  return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(value);
 }
 
 function resolveApp(arg) {
@@ -39,26 +98,35 @@ const TOOLS = [
     name: 'cu_session',
     description:
       '【推荐入口】建立一次性会话并在其中完成整套后台操作：start → capture/inspect → click/type/key → verify → end。' +
-      '会话会记住目标应用与窗口，后续调用不必重复解析；所有动作默认走 AX 语义或进程级定向投递，' +
+      '每个任务调用一次 start，后续始终传入返回的 session_id；动作走 AX 语义或进程级定向投递，' +
       '不移动真实鼠标、不切换前台、不抢键盘焦点。任务结束务必 end 释放资源。',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['start', 'list', 'state', 'capture', 'inspect', 'click', 'type', 'key', 'cursor', 'verify', 'end'],
+          enum: sessionActions,
           description: 'start=建会话；capture=抓窗口画面；inspect=读 AX 树；click/type/key=执行操作；verify=断言结果；end=释放',
         },
         session_id: { type: 'string', description: 'start 返回的会话 id，后续动作必填' },
         app: { type: 'string', description: 'start 时指定：bundleId / 应用名 / pid' },
+        window_id: { type: 'integer', description: 'start 时绑定指定窗口' },
+        identifier: { type: 'string', description: 'click 时匹配 AXIdentifier' },
         element_index: { type: 'number', description: 'inspect 返回的 index，用于按元素操作' },
         text: { type: 'string', description: 'click 时按文本匹配元素；type 时要输入的内容' },
         key: { type: 'string', description: '如 "cmd+a"、"Return"' },
-        x: { type: 'number', description: '窗口局部坐标（cursor 用）' },
-        y: { type: 'number', description: '窗口局部坐标' },
-        expect: { type: 'string', description: 'verify：期望在 AX 文本值中出现的字符串' },
+        x: { type: 'number', description: 'click 用屏幕坐标，cursor 用窗口局部坐标' },
+        y: { type: 'number', description: 'click 用屏幕坐标，cursor 用窗口局部坐标' },
+        expect: { type: 'string', description: 'click 的语义后置条件，或 verify 时在 AX 文本中查找的值' },
+        expect_el: { type: 'string', description: 'click 时用于验证的 AX 选择器，如 role:AXStaticText' },
+        match: { type: 'string', enum: expectationMatches, description: 'click 期望值的匹配方式' },
+        idempotent: { type: 'boolean', description: 'click 前条件已满足时允许跳过点击' },
+        expect_timeout: { type: 'integer', description: 'click 的验证等待毫秒数' },
         out_path: { type: 'string', description: 'capture：截图保存路径' },
         max_nodes: { type: 'number', description: 'inspect 最大节点数，默认 200' },
+        depth: { type: 'integer', description: 'inspect 最大深度' },
+        max_width: { type: 'integer', description: 'capture 截图最大宽度' },
+        animate: { type: 'boolean', description: 'cursor 移动时使用动画' },
         label: { type: 'string', description: '动作标签，显示在虚拟光标旁' },
         exact: { type: 'boolean', description: 'click 按文本匹配时要求完全相等，避免 "9" 撞 "99"' },
         no_ghost: { type: 'boolean', description: '不显示虚拟光标（不影响操作本身）' },
@@ -102,7 +170,7 @@ const TOOLS = [
   },
   {
     name: 'cu_click',
-    description: '点击。优先用 element_index（来自最近一次 cu_get_app_state / cu_find）；也可给屏幕坐标 x,y。background=true 时用 AXPress 不抢焦点。',
+    description: '点击指定的应用或窗口。可用 element_index 或屏幕坐标 x,y。AXPress 只用于左键单击。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -116,12 +184,13 @@ const TOOLS = [
         mode: {
           type: 'string',
           enum: ['auto', 'ax', 'targeted', 'global'],
-          description: 'auto=AX 优先、无变化自动升级为进程级定向投递；targeted=只走 postToPid+窗口上下文；global=真实鼠标注入（必须显式指定，会移动用户指针）',
+          description: 'auto=左键单击优先 AXPress，否则定向投递；targeted=只走 postToPid+窗口上下文；global=前台真实鼠标注入',
         },
+        allow_global: { type: 'boolean', description: '明确授权 mode=global 使用前台真实指针' },
         verify: { type: 'boolean', description: '点击后对比 AX 树指纹确认 UI 真的变了，默认 true' },
         ghost: { type: 'boolean', description: '显示 Agent 虚拟光标（不碰真实鼠标）' },
       },
-      required: ['app'],
+      anyOf: [{ required: ['app'] }, { required: ['window_id'] }],
     },
   },
   {
@@ -198,7 +267,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['start', 'move', 'click', 'hide', 'stop', 'status'] },
+        action: { type: 'string', enum: ghostActions },
         x: { type: 'number' },
         y: { type: 'number' },
         label: { type: 'string', description: '点击时显示的动作标签，如 "click"、"drag"' },
@@ -218,82 +287,178 @@ function toolResult(text, extra = []) {
   return { content: [{ type: 'text', text }, ...extra] };
 }
 
-async function callTool(name, args = {}) {
+function toolError(text) {
+  return { ...toolResult(text), isError: true };
+}
+
+function cliFailed(result) {
+  return result.code !== 0 || result.json?.ok === false
+    || ['failure', 'inconclusive'].includes(result.json?.result)
+    || (typeof result.json?.error === 'string' && result.json.error.length > 0);
+}
+
+function cliResult(result) {
+  const text = result.out || result.err || `wbcu exit: ${result.code}`;
+  if (cliFailed(result)) return toolError(text);
+  if (result.json === null) return toolError(`wbcu did not return JSON: ${text}`);
+  return toolResult(text);
+}
+
+async function callSession(args, signal) {
+  const act = args.action ?? 'list';
+  if (!sessionActions.includes(act)) return toolError('不支持的会话动作');
+  const sid = args.session_id;
+  const argv = ['session', act, '--json'];
+  let scope = 'owned';
+  if (act === 'start') {
+    const app = resolveApp(args.app);
+    if (!app) return toolError('start 需要 app 参数');
+    argv.push('--new', option('app', app));
+    if (args.window_id !== undefined) {
+      if (!validWindow(args.window_id)) return toolError('window_id 需要有效的窗口号');
+      argv.push(option('window', args.window_id));
+    }
+    if (args.no_ghost) argv.push('--no-ghost');
+  } else if (act !== 'list') {
+    if (!validId(sid)) return toolError(`${act} 需要有效的 session_id`);
+    if (!ownedIds.has(sid)) {
+      // Explicit end of a caller-supplied ID remains compatible. The caller
+      // selects exactly one session. Automatic cleanup is always private.
+      scope = act === 'end' ? null : 'external';
+    }
+    argv.push(option('id', sid));
+  }
+
+  switch (act) {
+    case 'capture':
+      if (args.out_path) argv.push(option('out', args.out_path));
+      if (args.max_width !== undefined) argv.push(option('max-width', args.max_width));
+      break;
+    case 'inspect': {
+      const max = args.max_nodes ?? 200;
+      if (!Number.isSafeInteger(max) || max < 1) return toolError('max_nodes 需要正整数');
+      argv.push(option('max', max));
+      if (args.depth !== undefined) argv.push(option('depth', args.depth));
+      break;
+    }
+    case 'click': {
+      if (args.element_index !== undefined) {
+        if (!Number.isSafeInteger(args.element_index) || args.element_index < 0) return toolError('element_index 需要非负整数');
+        argv.push(option('element', args.element_index));
+      } else if (args.identifier) {
+        argv.push(option('identifier', args.identifier));
+      } else if (args.text) {
+        argv.push(option('text', args.text));
+      } else if (Number.isFinite(args.x) && Number.isFinite(args.y)) {
+        argv.push(option('x', args.x), option('y', args.y));
+      } else {
+        return toolError('click 需要 element_index / identifier / text / x+y 之一');
+      }
+      if (args.exact) argv.push('--exact');
+      if (args.label) argv.push(option('label', args.label));
+      if (args.no_ghost) argv.push('--no-ghost');
+      if (args.no_verify && args.expect === undefined) argv.push('--no-verify');
+      if (args.expect !== undefined) {
+        if (typeof args.expect !== 'string' || args.expect === '') return toolError('expect 需要非空字符串');
+        argv.push(option('expect', args.expect));
+        if (args.expect_el) argv.push(option('expect-el', args.expect_el));
+        if (args.match !== undefined) {
+          if (!expectationMatches.includes(args.match)) return toolError('不支持的验证匹配方式');
+          argv.push(option('match', args.match));
+        }
+        if (args.idempotent) argv.push('--idempotent');
+        if (args.expect_timeout !== undefined) {
+          if (!Number.isSafeInteger(args.expect_timeout) || args.expect_timeout < 1 || args.expect_timeout >= 60000) {
+            return toolError('expect_timeout 需要小于命令超时 60000 毫秒的正整数');
+          }
+          argv.push(option('expect-timeout', args.expect_timeout));
+        }
+      } else if (args.expect_el || args.match || args.idempotent || args.expect_timeout !== undefined) {
+        return toolError('验证选项需要同时提供 expect');
+      }
+      break;
+    }
+    case 'type':
+      if (typeof args.text !== 'string') return toolError('type 需要 text');
+      argv.push(option('text', args.text));
+      if (args.element_index !== undefined) {
+        if (!Number.isSafeInteger(args.element_index) || args.element_index < 0) return toolError('element_index 需要非负整数');
+        argv.push(option('element', args.element_index));
+      }
+      break;
+    case 'key':
+      if (!args.key) return toolError('key 需要 key');
+      argv.push(option('combo', args.key));
+      break;
+    case 'cursor':
+      if (!Number.isFinite(args.x) || !Number.isFinite(args.y)) return toolError('cursor 需要 x/y');
+      argv.push(option('x', args.x), option('y', args.y));
+      if (args.label) argv.push(option('label', args.label));
+      if (args.animate) argv.push('--animate');
+      break;
+    case 'verify':
+      if (args.expect !== undefined) {
+        if (typeof args.expect !== 'string' || args.expect === '') return toolError('expect 需要非空字符串');
+        argv.push(option('expect', args.expect));
+      }
+      break;
+  }
+
+  const env = scope ? nativeEnv(scope) : undefined;
+  const result = await runWbcu(argv, { timeoutMs: 60000, signal, env });
+  if (act === 'start') {
+    const id = result.json?.session?.id;
+    if (!signal.aborted && !cliFailed(result) && validId(id) && result.json.reused === false
+        && !ownedIds.has(id)) {
+      ownedIds.add(id);
+    } else {
+      // Native start persists before printing the ID. A killed or failed child may leave
+      // an unannounced session, which cannot be used by any later request.
+      if (existsSync(env.WBCU_SESSION_DIR)) {
+        for (const entry of readdirSync(env.WBCU_SESSION_DIR)) {
+          if (entry.endsWith('.json') && !ownedIds.has(entry.slice(0, -5))) {
+            rmSync(path.join(env.WBCU_SESSION_DIR, entry), { force: true });
+          }
+        }
+      }
+      if (!cliFailed(result)) return toolError('未能确认创建了新会话');
+    }
+  }
+  if (act === 'key' && result.json?.verification === 'no_observable_change') return toolError(result.out);
+  return cliResult(result);
+}
+
+async function callTool(name, args, signal) {
   const app = resolveApp(args.app);
+  const needsApp = ['cu_list_windows', 'cu_get_app_state', 'cu_find_elements', 'cu_set_value',
+    'cu_type_text', 'cu_press_key', 'cu_scroll', 'cu_perform_action', 'cu_start_capture', 'cu_indicator_status'];
+  if (!app && needsApp.includes(name)) return toolError('需要 app 参数');
+  const run = (argv, options = {}) => runWbcu(argv, { ...options, signal });
 
   switch (name) {
-    case 'cu_session': {
-      const act = String(args.action || 'list');
-      const sid = args.session_id ? String(args.session_id) : '';
-      const argv = ['session', act];
-      const needId = ['state', 'capture', 'inspect', 'click', 'type', 'key', 'cursor', 'verify', 'end'];
-      if (needId.includes(act) && sid) argv.push('--id', sid);
-
-      switch (act) {
-        case 'start':
-          if (!args.app) return toolResult('start 需要 app 参数');
-          argv.push('--app', String(args.app));
-          if (args.no_ghost) argv.push('--no-ghost');
-          break;
-        case 'capture':
-          if (args.out_path) argv.push('--out', String(args.out_path));
-          break;
-        case 'inspect':
-          argv.push('--max', String(args.max_nodes || 200));
-          break;
-        case 'click':
-          if (typeof args.element_index === 'number') argv.push('--element', String(args.element_index));
-          else if (args.text) { argv.push('--text', String(args.text)); if (args.exact) argv.push('--exact'); }
-          else if (typeof args.x === 'number' && typeof args.y === 'number') argv.push('--x', String(args.x), '--y', String(args.y));
-          else return toolResult('click 需要 element_index / text / x+y 之一');
-          if (args.label) argv.push('--label', String(args.label));
-          if (args.no_ghost) argv.push('--no-ghost');
-          if (args.no_verify) argv.push('--no-verify');
-          break;
-        case 'type':
-          if (!args.text) return toolResult('type 需要 text');
-          argv.push('--text', String(args.text));
-          if (typeof args.element_index === 'number') argv.push('--element', String(args.element_index));
-          break;
-        case 'key':
-          if (!args.key) return toolResult('key 需要 key');
-          argv.push('--combo', String(args.key));
-          break;
-        case 'cursor':
-          if (typeof args.x !== 'number' || typeof args.y !== 'number') return toolResult('cursor 需要 x/y');
-          argv.push('--x', String(args.x), '--y', String(args.y));
-          if (args.label) argv.push('--label', String(args.label));
-          break;
-        case 'verify':
-          if (args.expect) argv.push('--expect', String(args.expect));
-          break;
-      }
-      argv.push('--json');
-      if (act === 'end' && !sid) argv.push('--all');
-      const r = runWbcu(argv, { timeoutMs: 60000 });
-      return toolResult(r.out || r.err);
-    }
+    case 'cu_session':
+      return callSession(args, signal);
 
     case 'cu_permissions': {
-      const r = runWbcu(['perm', '--json', ...(args.prompt ? ['--prompt'] : [])], { timeoutMs: 60000 });
-      return toolResult(r.out || r.err);
+      const r = await run(['perm', '--json', ...(args.prompt ? ['--prompt'] : [])], { timeoutMs: 60000 });
+      return cliResult(r);
     }
 
     case 'cu_list_apps': {
-      const r = runWbcu(['apps', '--json', ...(args.include_background ? ['--all'] : [])]);
-      return toolResult(r.out);
+      const r = await run(['apps', '--json', ...(args.include_background ? ['--all'] : [])]);
+      return cliResult(r);
     }
 
     case 'cu_list_windows': {
-      const r = runWbcu(['windows', '--json', '--app', app, ...(args.all ? ['--all'] : [])]);
-      return toolResult(r.out || r.err);
+      const r = await run(['windows', '--json', option('app', app), ...(args.all ? ['--all'] : [])]);
+      return cliResult(r);
     }
 
     case 'cu_get_app_state': {
       const maxNodes = String(args.max_nodes ?? 300);
-      const r = runWbcu(['app-state', '--json', '--app', app, '--max', maxNodes,
+      const r = await run(['app-state', '--json', option('app', app), '--max', maxNodes,
         '--max-width', String(args.max_width ?? 1024)], { timeoutMs: 60000 });
-      if (!r.json) return toolResult(`调用失败: ${r.err || r.out}`);
+      if (cliFailed(r) || !r.json) return cliResult(r);
       const axText = r.json.axText || '';
       const shot = r.json.screenshot;
       const meta = {
@@ -312,68 +477,85 @@ async function callTool(name, args = {}) {
     }
 
     case 'cu_find_elements': {
-      const argv = ['ax-find', '--json', '--app', app];
-      if (args.text) argv.push('--text', args.text);
-      if (args.role) argv.push('--role', args.role);
-      if (args.action) argv.push('--action', args.action);
-      const r = runWbcu(argv);
-      return toolResult(r.out || r.err);
+      const argv = ['ax-find', '--json', option('app', app)];
+      if (args.text) argv.push(option('text', args.text));
+      if (args.role) argv.push(option('role', args.role));
+      if (args.action) argv.push(option('action', args.action));
+      const r = await run(argv);
+      return cliResult(r);
     }
 
     case 'cu_click': {
-      const mode = args.mode || 'auto';
-      const extra = ['--mode', mode, '--button', args.button || 'left', '--count', String(args.count || 1), '--json'];
+      const mode = args.mode ?? 'auto';
+      if (!['auto', 'ax', 'targeted', 'global'].includes(mode)) return toolError('无效的点击模式');
+      if (mode === 'global' && args.allow_global !== true) return toolError('前台点击需要 allow_global=true');
+      const button = args.button ?? 'left';
+      const count = args.count ?? 1;
+      const hasWindow = args.window_id !== undefined;
+      if (hasWindow && !validWindow(args.window_id)) {
+        return toolError('window_id 需要有效的窗口号');
+      }
+      const target = [];
+      if (app) target.push(option('app', app));
+      if (hasWindow) target.push(option('window', String(args.window_id)));
+      if (!target.length) return toolError('需要 app 或 window_id');
+
+      if (!Number.isSafeInteger(count) || count < 1) return toolError('count 需要正整数');
+      const extra = [option('mode', mode), option('button', button), option('count', count), '--json'];
+      if (mode === 'global') extra.push('--allow-global');
       if (args.verify !== false) extra.push('--verify');
       if (args.ghost || process.env.WBCU_GHOST === '1') extra.push('--ghost');
 
-      if (typeof args.element_index === 'number') {
-        const t = runWbcu(['ax-tree', '--json', '--app', app, '--max', '4000']);
-        let item = null;
-        try {
-          const items = JSON.parse(t.out).items || [];
-          item = items.find((i) => i.index === args.element_index);
-        } catch { /* noop */ }
-        if (!item || item.x == null) {
-          const r = runWbcu(['ax-act', '--app', app, '--index', String(args.element_index), '--json']);
-          return toolResult(r.out || r.err);
+      let { x, y } = args;
+      if (args.element_index !== undefined) {
+        if (!app || !Number.isSafeInteger(args.element_index) || args.element_index < 0) {
+          return toolError('element_index 需要 app 参数和非负整数索引');
         }
-        const cx = item.x + item.w / 2, cy = item.y + item.h / 2;
-        const r = runWbcu(['click', '--app', app, '--x', String(cx), '--y', String(cy), ...extra]);
-        return toolResult(r.out || r.err);
+        const tree = await run(['ax-tree', '--json', option('app', app), '--max', '4000']);
+        if (cliFailed(tree) || !tree.json) return cliResult(tree);
+        const item = tree.json?.items?.find((i) => i.index === args.element_index);
+        if (!item || ![item.x, item.y, item.w, item.h].every(Number.isFinite)
+            || item.w <= 0 || item.h <= 0) {
+          if (item && !hasWindow && button === 'left' && count === 1 && args.verify === false
+              && (mode === 'auto' || mode === 'ax')) {
+            return cliResult(await run(['ax-act', option('app', app), option('index', String(args.element_index)), '--json']));
+          }
+          return toolError('目标元素没有可用坐标');
+        }
+        x = item.x + item.w / 2;
+        y = item.y + item.h / 2;
       }
-      if (typeof args.x === 'number' && typeof args.y === 'number') {
-        const base = ['click', '--x', String(args.x), '--y', String(args.y), ...extra];
-        if (app) base.push('--app', app);
-        if (typeof args.window_id === 'number') base.push('--window', String(args.window_id));
-        const r = runWbcu(base);
-        return toolResult(r.out || r.err);
-      }
-      return toolResult('需要 element_index 或 x/y');
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return toolError('需要 element_index 或 x/y');
+      return cliResult(await run(['click', ...target, '--x', String(x), '--y', String(y), ...extra], { env: nativeEnv('manual') }));
     }
 
     case 'cu_ghost': {
-      const sub = args.action || 'status';
+      const sub = args.action ?? 'status';
+      if (!ghostActions.includes(sub)) return toolError('不支持的虚拟光标动作');
       const argv = ['ghost', sub];
-      if (typeof args.x === 'number') argv.push('--x', String(args.x), '--y', String(args.y));
-      if (args.label) argv.push('--label', args.label);
+      if (sub === 'move') {
+        if (!Number.isFinite(args.x) || !Number.isFinite(args.y)) return toolError('虚拟光标移动需要 x 和 y');
+        argv.push(option('x', args.x), option('y', args.y));
+      }
+      if (args.label) argv.push(option('label', args.label));
       argv.push('--json');
-      const r = runWbcu(argv);
-      return toolResult(r.out || r.err);
+      const r = await run(argv, { env: nativeEnv('manual') });
+      return cliResult(r);
     }
 
     case 'cu_set_value': {
-      const r = runWbcu(['ax-set', '--app', app, '--index', String(args.element_index), '--value', String(args.value ?? ''), '--json']);
-      return toolResult(r.out || r.err);
+      const r = await run(['ax-set', option('app', app), option('index', String(args.element_index)), option('value', String(args.value ?? '')), '--json']);
+      return cliResult(r);
     }
 
     case 'cu_type_text': {
-      const r = runWbcu(['type', '--app', app, '--text', String(args.text ?? ''), '--json']);
-      return toolResult(r.out || r.err);
+      const r = await run(['type', option('app', app), option('text', String(args.text ?? '')), '--json']);
+      return cliResult(r);
     }
 
     case 'cu_press_key': {
-      const r = runWbcu(['key', '--app', app, '--combo', String(args.key), '--repeat', String(args.repeat ?? 1), '--json']);
-      return toolResult(r.out || r.err);
+      const r = await run(['key', option('app', app), option('combo', String(args.key)), option('repeat', String(args.repeat ?? 1)), '--json']);
+      return cliResult(r);
     }
 
     case 'cu_scroll': {
@@ -381,48 +563,52 @@ async function callTool(name, args = {}) {
       const pages = args.pages ?? 1;
       const dx = dir === 'left' ? -5 * pages : dir === 'right' ? 5 * pages : 0;
       const dy = dir === 'up' ? 5 * pages : dir === 'down' ? -5 * pages : 0;
-      const argv = ['scroll', '--app', app, '--dx', String(dx), '--dy', String(dy), '--json'];
-      if (typeof args.x === 'number') argv.push('--x', String(args.x), '--y', String(args.y));
-      const r = runWbcu(argv);
-      return toolResult(r.out || r.err);
+      const argv = ['scroll', option('app', app), '--dx', String(dx), '--dy', String(dy), '--json'];
+      if (args.x !== undefined || args.y !== undefined) {
+        if (!Number.isFinite(args.x) || !Number.isFinite(args.y)) return toolError('滚动坐标需要 x 和 y');
+        argv.push(option('x', args.x), option('y', args.y));
+      }
+      const r = await run(argv);
+      return cliResult(r);
     }
 
     case 'cu_perform_action': {
-      const r = runWbcu(['ax-act', '--app', app, '--index', String(args.element_index), '--action', String(args.action), '--json']);
-      return toolResult(r.out || r.err);
+      const r = await run(['ax-act', option('app', app), option('index', String(args.element_index)), option('action', String(args.action)), '--json']);
+      return cliResult(r);
     }
 
     case 'cu_start_capture': {
-      if (!app) return toolResult('需要 app');
-      if (sessions.has(app)) return toolResult(`应用 ${app} 已在捕获中`);
-      const seconds = String(args.seconds ?? 600);
-      const argv = ['stream', '--app', app, '--seconds', seconds];
-      if (args.frames_dir) argv.push('--dir', String(args.frames_dir));
-      const proc = spawn(WBCU, argv, { stdio: ['ignore', 'pipe', 'pipe'], detached: false });
-      let stderr = '';
-      proc.stderr.on('data', (d) => { stderr += d.toString(); });
-      sessions.set(app, { proc, startedAt: Date.now() });
-      proc.on('exit', () => sessions.delete(app));
-      await new Promise((r) => setTimeout(r, 1500));
-      const scan = runWbcu(['indicator-scan', '--app', app, '--json']);
-      return toolResult(`已启动窗口级持续捕获（${seconds}s）。系统共享指示器状态：\n${scan.out}\n${stderr}`);
+      if (!app) return toolError('需要 app');
+      if (closing) return toolError('MCP 正在关闭');
+      if (streams.has(app)) return toolError(`应用 ${app} 已在捕获中`);
+      const seconds = args.seconds ?? 600;
+      if (!Number.isFinite(seconds) || seconds <= 0 || seconds > Number.MAX_SAFE_INTEGER / 1e9) return toolError('seconds 超出有效范围');
+      const argv = ['stream', option('app', app), '--seconds', String(seconds), '--json'];
+      if (args.frames_dir) argv.push(option('dir', String(args.frames_dir)));
+      const session = startStream(app, argv);
+      const result = await waitForStream(session, 1500, signal);
+      if (signal.aborted) {
+        await stopStream(session);
+        return toolError('捕获已取消');
+      }
+      if (result) {
+        return cliResult({ ...result, out: result.out || '持续捕获进程已退出' });
+      }
+      return toolResult(`已启动捕获进程（${seconds}s），窗口帧尚未确认`);
     }
 
     case 'cu_stop_capture': {
-      const keys = app ? [app] : [...sessions.keys()];
-      if (keys.length === 0) return toolResult('当前没有进行中的捕获会话');
-      for (const k of keys) {
-        const s = sessions.get(k);
-        if (s) { try { s.proc.kill('SIGTERM'); } catch { /* noop */ } sessions.delete(k); }
-      }
-      await new Promise((r) => setTimeout(r, 1200));
-      const scan = app ? runWbcu(['indicator-scan', '--app', app, '--json']) : { out: '已全部停止' };
-      return toolResult(`已停止捕获：${keys.join(', ')}\n指示器复查：\n${scan.out}`);
+      const current = app ? [streams.get(app)].filter(Boolean) : [...streams.values()];
+      if (!current.length) return toolResult('当前没有进行中的捕获会话');
+      const results = await Promise.all(current.map(stopStream));
+      const apps = current.map((session) => session.app).join(', ');
+      if (results.some((result) => !result)) return toolError(`尚未确认停止捕获：${apps}`);
+      return toolResult(`已停止捕获：${apps}`);
     }
 
     case 'cu_indicator_status': {
-      const r = runWbcu(['indicator-scan', '--json', '--app', app]);
-      return toolResult(r.out || r.err);
+      const r = await run(['indicator-scan', '--json', option('app', app)]);
+      return cliResult(r);
     }
 
     default:
@@ -430,15 +616,105 @@ async function callTool(name, args = {}) {
   }
 }
 
+function startStream(app, argv) {
+  const proc = spawn(WBCU, argv, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const session = { app, proc };
+  let out = '';
+  let err = '';
+  streams.set(app, session);
+  session.done = new Promise((resolve) => {
+    proc.stdout.setEncoding('utf8').on('data', (chunk) => { out = (out + chunk).slice(-65536); });
+    proc.stderr.setEncoding('utf8').on('data', (chunk) => { err = (err + chunk).slice(-65536); });
+    proc.on('error', (error) => { err = error.message; });
+    proc.once('close', (code, signal) => {
+      if (streams.get(app) === session) streams.delete(app);
+      let json = null;
+      try { json = JSON.parse(out.trim()); } catch { /* 原样返回诊断 */ }
+      resolve({ code, out: out.trim(), err: err.trim() || signal, json });
+    });
+  });
+  return session;
+}
+
+function waitForStream(session, milliseconds, signal) {
+  if (signal?.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const finish = (result) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      resolve(result);
+    };
+    const abort = () => finish(null);
+    const timer = setTimeout(abort, milliseconds);
+    signal?.addEventListener('abort', abort, { once: true });
+    session.done.then(finish);
+  });
+}
+
+function stopStream(session) {
+  session.stopping ??= (async () => {
+    session.proc.kill('SIGTERM');
+    const result = await waitForStream(session, 1200);
+    if (result) return result;
+    session.proc.kill('SIGKILL');
+    return waitForStream(session, 500);
+  })();
+  return session.stopping;
+}
+
+let closing;
+let disconnected = false;
+
+async function closeResources() {
+  for (const controller of pending.values()) controller.abort();
+  const streamsStopped = Promise.all([...streams.values()].map(stopStream));
+  await commandQueue;
+  const streamResults = await streamsStopped;
+  const ghostResults = await Promise.all(['owned', 'external', 'manual'].map(async (scope) => {
+    if (!instanceDir || !existsSync(path.join(instanceDir, scope))) return true;
+    const result = await runWbcu(['ghost', 'stop', '--json'], { env: nativeEnv(scope), timeoutMs: 5000 });
+    return !cliFailed(result) && result.json?.stopped === true;
+  }));
+  if (instanceDir) {
+    rmSync(path.join(instanceDir, 'sessions'), { recursive: true, force: true });
+    if (ghostResults.every(Boolean)) rmSync(instanceDir, { recursive: true, force: true });
+  }
+  return ghostResults.every(Boolean) && streamResults.every(Boolean);
+}
+
+function close() {
+  closing ??= closeResources().catch((error) => {
+    console.error(`wbcu MCP cleanup: ${error.message}`);
+    return false;
+  });
+  return closing;
+}
+
+function disconnect(exitCode) {
+  if (disconnected) return;
+  disconnected = true;
+  process.stdin.pause();
+  void close().then((ok) => {
+    if (!ok) console.error('wbcu MCP could not confirm private resource cleanup');
+    process.exit(exitCode || (ok ? 0 : 1));
+  });
+}
+
 // ---------- JSON-RPC over stdio ----------
 function send(msg) {
-  process.stdout.write(JSON.stringify(msg) + '\n');
+  if (!disconnected) process.stdout.write(JSON.stringify(msg) + '\n');
 }
 
 function handle(msg) {
   const { id, method, params } = msg;
   const reply = (result) => send({ jsonrpc: '2.0', id, result });
   const fail = (code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
+
+  if (method === 'notifications/cancelled') {
+    pending.get(params?.requestId)?.abort();
+    return;
+  }
+  if (id === undefined) return;
 
   switch (method) {
     case 'initialize':
@@ -447,18 +723,33 @@ function handle(msg) {
         capabilities: { tools: { listChanged: false } },
         serverInfo: SERVER_INFO,
       });
-    case 'notifications/initialized':
-      return;
     case 'tools/list':
       return reply({ tools: TOOLS });
-    case 'tools/call':
-      return callTool(params?.name, params?.arguments || {})
-        .then((r) => reply(r))
-        .catch((e) => reply({ content: [{ type: 'text', text: `错误: ${e.message}` }], isError: true }));
+    case 'tools/call': {
+      if (closing) return fail(-32603, 'MCP 正在关闭');
+      if (pending.has(id)) return fail(-32600, '重复的请求 ID');
+      const controller = new AbortController();
+      const { signal } = controller;
+      pending.set(id, controller);
+      // Native AX snapshots are app-scoped. Keep inspection and mutation children
+      // ordered within this connection while continuing to process stdio.
+      commandQueue = commandQueue.then(async () => {
+        try {
+          if (signal.aborted) return;
+          const result = await callTool(params?.name, params?.arguments ?? {}, signal);
+          if (!signal.aborted) reply(result);
+        } catch (error) {
+          if (!signal.aborted) reply(toolError(`错误: ${error.message}`));
+        } finally {
+          pending.delete(id);
+        }
+      });
+      return;
+    }
     case 'ping':
       return reply({});
     case 'shutdown':
-      return reply({});
+      return close().then((ok) => ok ? reply({}) : fail(-32603, '尚未确认私有资源退出'));
     default:
       return fail(-32601, `Method not found: ${method}`);
   }
@@ -481,6 +772,12 @@ process.stdin.on('data', (chunk) => {
   }
 });
 
+process.stdin.on('end', () => disconnect(0));
+process.stdin.on('error', () => disconnect(1));
+process.stdout.on('error', () => disconnect(1));
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  process.once(signal, () => disconnect(code));
+}
 process.on('exit', () => {
-  for (const [, s] of sessions) { try { s.proc.kill('SIGTERM'); } catch { /* noop */ } }
+  for (const { proc } of streams.values()) proc.kill('SIGKILL');
 });

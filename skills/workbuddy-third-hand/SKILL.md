@@ -1,6 +1,6 @@
 ---
 name: workbuddy-third-hand
-version: 0.6.7
+version: 0.6.8
 description: WorkBuddy Third Hand —— 给 WorkBuddy 的第三只手，macOS 与 Windows 双平台。用各自平台的原生技术（macOS：ScreenCaptureKit + Accessibility + 进程级事件投递；Windows：Windows.Graphics.Capture + UI Automation + 定向窗口消息）在后台操作指定应用，优先不抢占用户真实鼠标、不切换前台、不抢键盘焦点，并且每次操作都读值验证。当用户要求「帮我操作另一个应用」「在后台完成桌面任务」「不要影响我正在用的鼠标」「读一下另一个应用里的信息」「点一下那个按钮」「同时在两个应用里干活」「用虚拟鼠标操作某个窗口」，或需要在计算器 / 记事本 / 文件资源管理器 / Finder / 文本编辑 / Electron 应用里做自动化时使用。
 agent_created: true
 ---
@@ -26,17 +26,25 @@ agent_created: true
 
 ---
 
-## 〇、第一步：判断平台（v0.6.0）
+## 每次任务的第一条工具调用
 
-一个技能，两个引擎，**动作语义相同、底层能力不同**。开工前先确认自己在哪个系统上：
+WorkBuddy 载入本技能后，先调用技能内的入口，读它返回的本地版本、上游版本和状态，再执行用户的动作。脚本随本技能安装。若技能来源显示自定义目录，以实际加载的 SKILL.md 所在目录为准。
 
-```bash
-# macOS
-wbcu version
+macOS：
 
-# Windows（PowerShell / cmd）
-wbcu.exe version
+```sh
+bash "$HOME/.workbuddy/skills/workbuddy-third-hand/scripts/enter.sh"
 ```
+
+Windows PowerShell：
+
+```powershell
+& "$env:USERPROFILE/.workbuddy/skills/workbuddy-third-hand/scripts/enter.cmd"
+```
+
+入口会自动对照 GitHub main 的版本。有匹配的可信完整包时，自动校验并同步引擎、技能与平台配套组件。默认先试镜像，再试 GitHub 直连。上游暂未发包、断网或本地版本较新时，继续本地任务。已更新时重新读取磁盘上的 SKILL.md，再用新版本操作。成功检查缓存 6 小时，网络失败缓存 5 分钟；需要立即重查时在入口后加 `--force`。也可直接把原生参数传给入口（例如 `enter.cmd version`），先预检再执行同一引擎命令。后续每次点击无需联网。
+
+## 判断平台
 
 | 平台 | 引擎 | 二进制 | 底层技术 |
 |---|---|---|---|
@@ -82,6 +90,23 @@ wbcu.exe version
 
 本技能是**第 3 档**，不是万能替代品。能在终端里干的事不要动 GUI。
 
+### macOS 办公文件与工作流
+
+Mac 完整包和仓库安装脚本提供三个工具，使用 Python 3.9+。
+
+```bash
+"$HOME/.local/bin/wbcu-discover"
+"$HOME/.local/bin/wbcu-textutil" extract './来稿.rtf' --json
+"$HOME/.local/bin/wbcu-textutil" txt-to-rtf './稿件.txt' './稿件.rtf' --json
+"$HOME/.local/bin/wbcu-workflow" learn --help
+"$HOME/.local/bin/wbcu-workflow" replay --help
+```
+
+`wbcu-discover` 只检查本地 `textutil`、`soffice` 和 `agent-browser` 的可执行路径。
+浏览器 MCP 注册状态由宿主确认。办公文件提取和转换无需桌面会话。
+`wbcu-workflow` 使用已安装的同目录 `wbcu`，对一个应用构建下的既有会话学习或重放逐步验证的 AXPress。
+详情在 `~/.local/share/wbcu/docs/office-harness.md` 和 `~/.local/share/wbcu/docs/workflow-memory.md`。
+
 ### 网页 vs 原生：先选对工具
 
 | 目标 | 用什么 | 调用方式 |
@@ -121,6 +146,10 @@ wbcu session start --app <bundleId> --json   # ④ 建会话
 ```
 
 ### Windows
+
+当前候选应同时核对 `wbcu.exe version`、`wbcuf.exe version` 和已安装
+`SKILL.md` 的 `version:`，三者均为 `0.6.8`。用安装目录的完整路径可确认实际调用的版本。
+Windows 交付和 Restricted 环境的交互式安装方式见 `docs/windows-installation.md`。
 
 ```powershell
 wbcu.exe capabilities --json                 # ① 能力矩阵（含 not_tested 的诚实标注）
@@ -199,6 +228,22 @@ wbcu.exe click --id $sid --x 12 --y 40 --coord-space client --json
 
 wbcu.exe session end --id $sid
 ```
+
+### Windows 控件经验与工作流（0.6.8 候选）
+
+`wbcu.exe experience list --json` 查看控件结构经验。用明确的 `--automationid`、
+`--state automationid:<ID>` 和 `--expect` 验证一次控件操作。回执的经验命中以本次
+UIA 动作和读值验证为准。
+
+```powershell
+$build = wbcu.exe workflow identity --id $sid --json | ConvertFrom-Json
+# $slotJson 是调用者提供的 JSON 对象。
+$slotJson | wbcu.exe workflow learn counts --id $sid --app-key $build.appKey --build-key $build.buildKey --version $build.appVersion --steps 'button,display,zero,one;button,display,one,two' --json
+$slotJson | wbcu.exe workflow replay counts --id $sid --json
+```
+
+学习和重放均会执行操作。先确认会话、应用构建和窗口起始状态。工作流模板只保存槽名和
+验收元数据，调用时从标准输入提供 AutomationId 和前后值。详见 `docs/workflow-memory.md`。
 
 ### 截图与遮挡（v0.6.3）
 

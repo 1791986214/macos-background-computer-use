@@ -56,6 +56,7 @@ struct SessionState {
             "ghostEnabled": ghostEnabled,
             "captureCount": captureCount,
             "actionCount": actionCount,
+            "lastFingerprint": lastFingerprint,
             "lastVerification": lastVerification
         ]
     }
@@ -63,8 +64,9 @@ struct SessionState {
     static func from(_ d: [String: Any]) -> SessionState? {
         guard let id = d["id"] as? String,
               let bid = d["bundleId"] as? String,
-              let pid = d["pid"] as? Int,
-              let wid = d["windowId"] as? Int,
+              let pidValue = d["pid"] as? Int, let pid = pid_t(exactly: pidValue), pid > 0,
+              let winValue = d["windowId"] as? Int, let wid = CGWindowID(exactly: winValue), wid > 0,
+              let created = d["createdAt"] as? Double, created.isFinite, validSessionID(id),
               let f = d["windowFrame"] as? [String: Any] else { return nil }
         let frame = CGRect(x: (f["x"] as? Double) ?? 0, y: (f["y"] as? Double) ?? 0,
                            width: (f["w"] as? Double) ?? 0, height: (f["h"] as? Double) ?? 0)
@@ -72,7 +74,7 @@ struct SessionState {
             id: id, bundleId: bid,
             appName: (d["appName"] as? String) ?? bid,
             pid: pid_t(pid), windowId: CGWindowID(wid), windowFrame: frame,
-            createdAt: (d["createdAt"] as? Double) ?? Date().timeIntervalSince1970,
+            createdAt: created,
             ghostEnabled: (d["ghostEnabled"] as? Bool) ?? true,
             captureCount: (d["captureCount"] as? Int) ?? 0,
             actionCount: (d["actionCount"] as? Int) ?? 0,
@@ -82,22 +84,89 @@ struct SessionState {
     }
 }
 
+struct GhostSessionOwner: Equatable {
+    let id: String
+    let createdAt: Double
+
+    init(_ session: SessionState) {
+        id = session.id
+        createdAt = session.createdAt
+    }
+
+    init?(_ value: Any) {
+        guard let fields = value as? [String: Any], let id = fields["id"] as? String,
+              validSessionID(id),
+              let createdAt = fields["createdAt"] as? Double, createdAt.isFinite else { return nil }
+        self.id = id
+        self.createdAt = createdAt
+    }
+
+    var dict: [String: Any] { ["id": id, "createdAt": createdAt] }
+
+    var isActive: Bool { loadSession(id)?.createdAt == createdAt }
+
+    func matches(window: CGWindowID?, pid: pid_t) -> Bool {
+        guard let session = loadSession(id), session.createdAt == createdAt else { return false }
+        return session.windowId == window && session.pid == pid
+    }
+}
+
 func sessionsDir() -> URL {
-    let d = stateDir().appendingPathComponent("sessions")
+    let override = ProcessInfo.processInfo.environment["WBCU_SESSION_DIR"]
+    let d = override.map { URL(fileURLWithPath: $0) } ?? stateDir().appendingPathComponent("sessions")
     try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
     return d
 }
 
-func sessionPath(_ id: String) -> URL { sessionsDir().appendingPathComponent("\(id).json") }
-
-func saveSession(_ s: SessionState) {
-    if let d = try? JSONSerialization.data(withJSONObject: s.toDict(), options: [.prettyPrinted, .sortedKeys]) {
-        try? d.write(to: sessionPath(s.id))
+func validSessionID(_ value: String) -> Bool {
+    !value.isEmpty && value.utf8.count <= 128 && value.utf8.allSatisfy {
+        (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
     }
 }
 
+func sessionPath(_ id: String) -> URL { sessionsDir().appendingPathComponent("\(id).json") }
+
+private func withSessionLock<T>(_ body: () -> T) -> T? {
+    let path = sessionsDir().appendingPathComponent(".sessions.lock").path
+    let fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    guard flock(fd, LOCK_EX) == 0 else { return nil }
+    return body()
+}
+
+@discardableResult
+func saveSession(_ session: SessionState, creating: Bool = false, action: Bool = false, capture: Bool = false) -> Bool {
+    withSessionLock {
+        let previous = loadSession(session.id)
+        if creating {
+            guard previous == nil else { return false }
+        } else {
+            // An action that began before session end cannot recreate the deleted owner.
+            guard previous?.createdAt == session.createdAt else { return false }
+        }
+        var next = previous ?? session
+        next.windowFrame = session.windowFrame
+        if action {
+            next.actionCount += 1
+            next.lastVerification = session.lastVerification
+            next.lastFingerprint = session.lastFingerprint
+        }
+        if capture { next.captureCount += 1 }
+        return writeSession(next)
+    } ?? false
+}
+
+private func writeSession(_ session: SessionState) -> Bool {
+    do {
+        let data = try JSONSerialization.data(withJSONObject: session.toDict(), options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: sessionPath(session.id), options: .atomic)
+        return true
+    } catch { return false }
+}
+
 func loadSession(_ id: String) -> SessionState? {
-    guard let d = try? Data(contentsOf: sessionPath(id)),
+    guard validSessionID(id), let d = try? Data(contentsOf: sessionPath(id)),
           let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
     return SessionState.from(o)
 }
@@ -126,8 +195,14 @@ func pruneSessions(maxAgeSeconds: Int = 24 * 3600, dryRun: Bool = false) -> (rem
         let age = Int(Date().timeIntervalSince1970 - s.createdAt)
         let deadTarget = !sessionTargetAlive(s)
         if deadTarget || age > maxAgeSeconds {
-            if !dryRun { try? FileManager.default.removeItem(at: sessionPath(s.id)) }
-            removed += 1
+            if dryRun || withSessionLock({
+                guard GhostSessionOwner(s).isActive else { return false }
+                return (try? FileManager.default.removeItem(at: sessionPath(s.id))) != nil
+            }) == true {
+                removed += 1
+            } else {
+                kept += 1
+            }
         } else {
             kept += 1
         }
@@ -141,9 +216,9 @@ func pruneSessions(maxAgeSeconds: Int = 24 * 3600, dryRun: Bool = false) -> (rem
 /// 重算整树指纹、重新拉 ghost daemon —— 每一步都在重复初始化，还容易把
 /// 「打开应用」这一步重跑一遍（那是真正抢前台的动作）。
 /// 有了复用，一个任务全程只有一个会话，初始化只做一次。
-func liveSession(forBundleId bid: String) -> SessionState? {
+func liveSession(forBundleId bid: String, pid: pid_t? = nil, window: Int? = nil, noGhost: Bool = false) -> SessionState? {
     allSessions()
-        .filter { $0.bundleId == bid && sessionTargetAlive($0) }
+        .filter { $0.bundleId == bid && (pid == nil || $0.pid == pid) && (window == nil || Int($0.windowId) == window) && (!noGhost || !$0.ghostEnabled) && sessionTargetAlive($0) }
         .max { $0.createdAt < $1.createdAt }
 }
 
@@ -151,16 +226,18 @@ func liveSession(forBundleId bid: String) -> SessionState? {
 
 /// 目标进程是否还活着、窗口是否还在（决定 target_gone）
 func sessionTargetAlive(_ s: SessionState) -> Bool {
-    guard let app = NSRunningApplication(processIdentifier: s.pid), !app.isTerminated else { return false }
+    guard let app = NSRunningApplication(processIdentifier: s.pid), !app.isTerminated,
+          (app.bundleIdentifier ?? s.bundleId) == s.bundleId else { return false }
     let wins = listCGWindows(onScreenOnly: false)
     return wins.contains { $0.id == s.windowId && $0.pid == s.pid }
 }
 
 /// 窗口移动/缩放后刷新 frame（Ghost 跟随与坐标换算都依赖它）
 func refreshSessionWindow(_ s: inout SessionState) -> Bool {
-    guard let rec = listCGWindows(onScreenOnly: false).first(where: { $0.id == s.windowId }) else { return false }
+    guard let app = NSRunningApplication(processIdentifier: s.pid), !app.isTerminated,
+          (app.bundleIdentifier ?? s.bundleId) == s.bundleId,
+          let rec = listCGWindows(onScreenOnly: false).first(where: { $0.id == s.windowId && $0.pid == s.pid }) else { return false }
     s.windowFrame = rec.bounds
-    s.pid = rec.pid
     return true
 }
 
@@ -177,13 +254,13 @@ func resolveMainWindow(pid: pid_t) -> (CGWindowID, CGRect)? {
 
 /// 会话内按 index 取元素：必须复用与 ax-tree 相同的快照路径
 func sessionElement(_ s: SessionState, index: Int) -> AXUIElement? {
-    guard let paths = loadSnapshotPaths(s.pid), index >= 0, index < paths.count else { return nil }
-    return elementAt(pid: s.pid, path: paths[index])
+    guard let paths = loadSnapshotPaths(s.pid, windowID: s.windowId), index >= 0, index < paths.count else { return nil }
+    return elementAt(pid: s.pid, path: paths[index], windowID: s.windowId)
 }
 
 /// 读取整个 AX 树里的所有非空文本值（用于 --expect 断言）
 func sessionTextValues(_ s: SessionState, maxNodes: Int = 800) -> [String] {
-    let snap = walkAX(pid: s.pid, maxDepth: 12, maxNodes: maxNodes, includeActions: false, skipMenuBar: true)
+    let snap = walkAX(pid: s.pid, maxDepth: 12, maxNodes: maxNodes, includeActions: false, skipMenuBar: true, windowID: s.windowId)
     return snap.items.compactMap { it in
         let v = it.value.trimmingCharacters(in: .whitespacesAndNewlines)
         return v.isEmpty ? nil : v
@@ -210,9 +287,10 @@ func cmdSession(_ args: Args) {
     case "verify": sessionVerify(args)
     case "end":   sessionEnd(args)
     case "prune": sessionPrune(args)
+    case "rebind": sessionRebind(args)
     default:
         emitText("""
-        wbcu session <start|list|state|capture|inspect|click|type|key|cursor|verify|end|prune>
+        wbcu session <start|list|state|capture|inspect|click|type|key|cursor|verify|end|prune|rebind>
 
         示例：
           wbcu session start --app com.apple.calculator
@@ -235,7 +313,7 @@ private func needSession(_ args: Args) -> SessionState {
             emitError(CUError.windowNotFound, "应用未运行: \(token)")
         }
         let bid = app.bundleIdentifier ?? token
-        if var live = liveSession(forBundleId: bid) {
+        if var live = liveSession(forBundleId: bid, pid: app.processIdentifier, window: args.int("window"), noGhost: args.flag("no-ghost")) {
             _ = refreshSessionWindow(&live)
             return live
         }
@@ -247,13 +325,42 @@ private func needSession(_ args: Args) -> SessionState {
     guard var s = loadSession(id) else {
         emitError(CUError.sessionNotFound, "会话不存在: \(id)")
     }
-    if !sessionTargetAlive(s) {
-        if !refreshSessionWindow(&s) {
-            emitError(CUError.targetGone, "目标应用或窗口已消失（pid \(s.pid), window \(s.windowId)）")
-        }
+    guard refreshSessionWindow(&s) else {
+        emitError(CUError.targetGone, "绑定的目标进程或窗口已关闭")
     }
-    _ = refreshSessionWindow(&s)
     return s
+}
+
+// Only an explicit, same-application window may become the new generation of a session.
+private func sessionRebind(_ args: Args) {
+    guard let id = args.str("id"), let original = loadSession(id),
+          let text = args.str("window"), let wid = CGWindowID(text), wid > 0 else {
+        emitError(CUError.badRequest, "需要原会话 --id 和新的明确窗口 --window")
+    }
+    guard let win = listCGWindows(onScreenOnly: false).first(where: { $0.id == wid && $0.layer == 0 }),
+          let app = NSRunningApplication(processIdentifier: win.pid), app.bundleIdentifier == original.bundleId,
+          axWindowElement(pid: win.pid, windowID: wid) != nil else {
+        emitError(CUError.windowNotFound, "目标窗口不属于原应用或已关闭")
+    }
+    enforceGuard(pid: win.pid, action: "session rebind")
+    let old = GhostSessionOwner(original)
+    var updated = original
+    let changed = original.pid != win.pid || original.windowId != wid
+    if changed {
+        updated.pid = win.pid
+        updated.windowId = wid
+        updated.windowFrame = win.bounds
+        updated.createdAt = Date().timeIntervalSince1970
+        updated.lastFingerprint = ""
+        updated.lastVerification = "not_requested"
+        guard withSessionLock({ old.isActive && writeSession(updated) }) == true else {
+            emitError("session_changed", "会话已结束或被另一操作重新绑定")
+        }
+        _ = cleanUpSessionGhosts([old], remaining: 1)
+    }
+    if gJSONMode { emit(["ok": true, "rebound": changed, "session": updated.toDict()]) }
+    else { emitText("会话 \\(id) 绑定窗口 \\(wid)") }
+    exit(0)
 }
 
 private func sessionPrune(_ args: Args) {
@@ -304,10 +411,12 @@ private func sessionStart(_ args: Args) {
     // 这一步省掉的是重复的窗口发现 + 整树指纹（60~90ms）+ ghost daemon 拉起，
     // 更重要的是让「一个任务 = 一个会话」，从结构上消除「每步重新初始化」。
     if !args.flag("new") {
-        if var live = liveSession(forBundleId: bid) {
+        if var live = liveSession(forBundleId: bid, pid: app.processIdentifier, window: args.int("window"), noGhost: args.flag("no-ghost")) {
             let before = live.windowId
             _ = refreshSessionWindow(&live)
-            saveSession(live)
+            guard saveSession(live) else {
+                emitError("session_storage_failed", "无法更新会话 \(live.id)")
+            }
             let out: [String: Any] = [
                 "ok": true, "reused": true, "session": live.toDict(),
                 "permissions": ["accessibility": p.accessibility, "screenRecording": p.screenRecording,
@@ -323,7 +432,7 @@ private func sessionStart(_ args: Args) {
         }
     }
 
-    var s = createSession(app: app, bundleId: bid, args: args)
+    let s = createSession(app: app, bundleId: bid, args: args)
     let out: [String: Any] = [
         "ok": true, "reused": false, "session": s.toDict(),
         "permissions": ["accessibility": p.accessibility, "screenRecording": p.screenRecording,
@@ -346,9 +455,9 @@ func createSession(app: NSRunningApplication, bundleId bid: String, args: Args) 
 
     var wid: CGWindowID
     var frame: CGRect
-    if let explicit = args.int("window") {
-        guard let rec = listCGWindows(onScreenOnly: false).first(where: { $0.id == CGWindowID(explicit) }) else {
-            emitError(CUError.windowNotFound, "窗口不存在: \(explicit)")
+    if let raw = args.str("window") {
+        guard let explicit = UInt32(raw), explicit > 0, let rec = listCGWindows(onScreenOnly: false).first(where: { $0.id == CGWindowID(explicit) }) else {
+            emitError(CUError.windowNotFound, "窗口不存在: \(raw)")
         }
         wid = CGWindowID(explicit); frame = rec.bounds
         if rec.pid != pid { emitError(CUError.badRequest, "窗口 \(explicit) 不属于 pid \(pid)") }
@@ -359,19 +468,19 @@ func createSession(app: NSRunningApplication, bundleId bid: String, args: Args) 
         wid = r.0; frame = r.1
     }
 
-    let id = "s\(Int(Date().timeIntervalSince1970 * 1000) % 100000)"
+    let id = "s" + UUID().uuidString.lowercased()
     let ghost = !args.flag("no-ghost")
-    var s = SessionState(id: id, bundleId: bid,
+    let s = SessionState(id: id, bundleId: bid,
                          appName: app.localizedName ?? bid,
                          pid: pid, windowId: wid, windowFrame: frame,
                          createdAt: Date().timeIntervalSince1970,
                          ghostEnabled: ghost, captureCount: 0, actionCount: 0,
-                         lastFingerprint: axFingerprint(pid: pid).hash,
+                         lastFingerprint: axFingerprint(pid: pid, windowID: wid).hash,
                          lastVerification: "not_requested")
-    // ghost daemon 拉起是非阻塞的：会话建立不该等一个可视化组件就绪。
-    // 真正第一次 goto 时再等它（那时才需要它画）。
-    if ghost { ensureGhostDaemon(waitForReady: false) }
-    saveSession(s)
+    // The helper is launched by the first cursor action.
+    guard saveSession(s, creating: true) else {
+        emitError("session_storage_failed", "无法保存新会话")
+    }
     return s
 }
 
@@ -393,12 +502,13 @@ private func sessionList() {
 private func sessionState(_ args: Args) {
     var s = needSession(args)
     _ = refreshSessionWindow(&s)
-    saveSession(s)
+    var details = s.toDict()
+    if let v = sessionAppVersion(s) { details["appVersion"] = v.version; details["appBuild"] = v.build }
     let out: [String: Any] = [
-        "ok": true, "session": s.toDict(),
+        "ok": true, "session": details,
         "targetAlive": sessionTargetAlive(s),
         "targetActive": NSRunningApplication(processIdentifier: s.pid)?.isActive ?? false,
-        "fingerprint": axFingerprint(pid: s.pid).hash,
+        "fingerprint": axFingerprint(pid: s.pid, windowID: s.windowId).hash,
         "cursorDaemon": ghostDaemonAlive()
     ]
     if gJSONMode { emit(out) } else {
@@ -423,8 +533,7 @@ private func sessionCapture(_ args: Args) {
     guard captureWindowOnce(windowId: s.windowId, maxWidth: args.int("max-width"), to: url) else {
         emitError("capture_failed", "窗口捕获失败（window \(s.windowId)），可能窗口已关闭或权限不足")
     }
-    s.captureCount += 1
-    saveSession(s)
+    saveSession(s, capture: true)
     var size = ""
     if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
        let img = CGImageSourceCreateImageAtIndex(src, 0, nil) {
@@ -444,7 +553,7 @@ private func sessionInspect(_ args: Args) {
     let depth = args.int("depth") ?? 12
     let maxN = args.int("max") ?? 200
     let snap = walkAX(pid: s.pid, maxDepth: depth, maxNodes: maxN * 2,
-                      includeActions: true, skipMenuBar: !args.flag("menubar"))
+                      includeActions: true, skipMenuBar: true, windowID: s.windowId)
     saveSnapshot(snap)
     if gJSONMode {
         let items = snap.items.prefix(maxN).map { it -> [String: Any] in
@@ -472,6 +581,10 @@ private func sessionClick(_ args: Args) {
     var s = needSession(args)
     _ = refreshSessionWindow(&s)
 
+    if args.opts.keys.contains(where: { $0.hasPrefix("workflow-") })
+        || args.flags.contains(where: { $0.hasPrefix("workflow-") }) {
+        workflowPress(args, session: &s)
+    }
     let showCursor = !args.flag("no-ghost") && s.ghostEnabled
     let verify = !args.flag("no-verify")
     let label = args.str("label") ?? "click"
@@ -482,15 +595,10 @@ private func sessionClick(_ args: Args) {
     var point: CGPoint
     var targetDesc: [String: Any] = [:]
     var preResolved: AXUIElement? = nil
-    var prePath: [Int]? = nil
-    var learnLabel = ""
-    var learnRole = ""
-    var learnIdentifier = ""
-    var observeEl: AXUIElement? = nil
-    var observePath: [Int]? = nil
-    var snapBefore: AXSnapshot? = nil
+    var experienceScope: ExpScope? = nil
+    var experienceTarget: ExpTarget? = nil
+    var reusedExperience = false
     var expStatus = "disabled"
-    var resolveMs = 0.0
 
     // ---------- 1) 定位目标 ----------
     let tResolve = nowNs()
@@ -499,10 +607,6 @@ private func sessionClick(_ args: Args) {
             emitError(CUError.noPressableElement, "index \(idx) 无效：先跑 wbcu session inspect 重新取快照")
         }
         preResolved = el
-        if let paths = loadSnapshotPaths(s.pid), idx < paths.count { prePath = paths[idx] }
-        learnRole = axStr(el, kAXRoleAttribute) ?? ""
-        learnIdentifier = axStr(el, "AXIdentifier") ?? ""
-        learnLabel = axStr(el, kAXTitleAttribute) ?? axStr(el, kAXDescriptionAttribute) ?? ""
         expStatus = "explicit"
         if let p = axPoint(el, kAXPositionAttribute), let sz = axSize(el, kAXSizeAttribute) {
             point = CGPoint(x: p.x + sz.width / 2, y: p.y + sz.height / 2)
@@ -512,117 +616,78 @@ private func sessionClick(_ args: Args) {
         targetDesc = ["element": idx]
 
     } else if let ident = args.str("identifier") {
-        // 按稳定标识点。为什么需要它：
-        // 计算器的清除键标签会在「清除 / 全部清除 / C」之间随输入状态切换，
-        // 按文字找在脏状态下会直接找不到（实测踩过），而 AXIdentifier 是稳定的。
-        learnIdentifier = ident
-        let key = "id:\(ident)"
-        if useExperience, let hit = expLookup(app: s.bundleId, pid: s.pid, intent: "click", label: key) {
+        let scope = ExpScope(s)
+        experienceScope = useExperience ? scope : nil
+        let lookup = experienceScope.map { expLookup(in: $0, identifier: ident) }
+        if let hit = lookup?.target {
+            point = hit.point
             preResolved = hit.element
-            prePath = hit.entry.path
-            learnRole = hit.entry.role
-            expStatus = "hit(\(hit.entry.status))"
-            resolveMs = hit.resolveMs
-            if let p = axPoint(hit.element, kAXPositionAttribute),
-               let sz = axSize(hit.element, kAXSizeAttribute) {
-                point = CGPoint(x: p.x + sz.width / 2, y: p.y + sz.height / 2)
-            } else {
-                point = CGPoint(x: s.windowFrame.midX, y: s.windowFrame.midY)
-            }
+            experienceTarget = hit
+            reusedExperience = true
+            expStatus = lookup?.status ?? "miss"
         } else {
-            expStatus = (useExperience && expStats(app: s.bundleId).entries > 0) ? "miss" : "cold"
+            expStatus = lookup?.status ?? (useExperience ? "miss" : "disabled")
             let snap = walkAX(pid: s.pid, maxDepth: 14, maxNodes: 2000,
-                              includeActions: true, skipMenuBar: true)
+                              includeActions: true, skipMenuBar: true, windowID: s.windowId)
             saveSnapshot(snap)
-            guard let h = snap.items.first(where: { $0.identifier == ident }) else {
+            let matches = snap.items.filter {
+                $0.identifier == ident && (scope == nil || $0.path.first == scope?.windowIndex)
+            }
+            guard let target = matches.first else {
                 emitError(CUError.noPressableElement, "没找到 identifier 为「\(ident)」的元素")
             }
-            learnRole = h.role
-            if learnLabel.isEmpty { learnLabel = h.title.isEmpty ? h.desc : h.title }
-            snapBefore = snap
-            if let el = elementAt(pid: s.pid, path: h.path) { preResolved = el; prePath = h.path }
-            guard let pos = h.pos, let sz = h.size else {
+            preResolved = elementAt(pid: s.pid, path: target.path, windowID: s.windowId)
+            guard let position = target.pos, let size = target.size else {
                 emitError(CUError.noPressableElement, "元素没有坐标")
             }
-            point = CGPoint(x: pos.x + sz.width / 2, y: pos.y + sz.height / 2)
+            point = CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
+            if verify, args.str("expect")?.isEmpty == false, !snap.truncated,
+               let scope = experienceScope, matches.count == 1, let preResolved,
+               let evidence = expTarget(in: scope, path: Array(target.path.dropFirst()), identifier: ident),
+               CFEqual(preResolved, evidence.element) {
+                experienceTarget = evidence
+            }
         }
         targetDesc = ["identifier": ident, "experience": expStatus]
 
     } else if let text = args.str("text") {
-        learnLabel = text
-        // 先看经验库：命中就 O(depth) 回查，跳过整树遍历
-        if useExperience, let hit = expLookup(app: s.bundleId, pid: s.pid, intent: "click", label: text) {
-            preResolved = hit.element
-            prePath = hit.entry.path
-            learnRole = hit.entry.role
-            learnIdentifier = hit.entry.identifier
-            expStatus = "hit(\(hit.entry.status))"
-            resolveMs = hit.resolveMs
-            // 事件驱动验证默认关闭：
-            // 实测（Calculator，macOS 26.6）学到的观测元素常落在「上个表达式」上，
-            // 只在表达式提交时变化，普通按键必然超时；而单次指纹遍历只要 ~10ms。
-            // 所以默认走指纹，需要时用 --observe-watch 显式开启。
-            if args.flag("observe-watch"),
-               let op = hit.entry.observePath, let el = elementAt(pid: s.pid, path: op) {
-                observeEl = el; observePath = op
-            }
-            // 命中路径也要给出坐标：AXPress 不需要它，但 targeted 兜底与光标定位要
-            if let p = axPoint(hit.element, kAXPositionAttribute),
-               let sz = axSize(hit.element, kAXSizeAttribute) {
-                point = CGPoint(x: p.x + sz.width / 2, y: p.y + sz.height / 2)
-            } else {
-                point = CGPoint(x: s.windowFrame.midX, y: s.windowFrame.midY)
-            }
-        } else {
-            expStatus = (useExperience && expStats(app: s.bundleId).entries > 0) ? "miss" : "cold"
-            let snap = walkAX(pid: s.pid, maxDepth: 14, maxNodes: 2000,
-                              includeActions: true, skipMenuBar: true)
-            saveSnapshot(snap)
-            let exact = args.flag("exact")
-            let needle = text.lowercased()
-            let hit = snap.items.first { it in
-                let cands = [it.title, it.value, it.desc, it.identifier].map { $0.lowercased() }
-                return exact ? cands.contains(needle) : cands.joined(separator: " ").contains(needle)
-            }
-            guard let h = hit else {
-                emitError(CUError.noPressableElement, "没找到文本为「\(text)」的元素")
-            }
-            learnRole = h.role
-            learnIdentifier = h.identifier
-            if learnLabel.isEmpty { learnLabel = h.title.isEmpty ? h.desc : h.title }
-            snapBefore = snap
-            if let el = elementAt(pid: s.pid, path: h.path) { preResolved = el; prePath = h.path }
-            guard let pos = h.pos, let sz = h.size else {
-                emitError(CUError.noPressableElement, "元素没有坐标")
-            }
-            point = CGPoint(x: pos.x + sz.width / 2, y: pos.y + sz.height / 2)
+        let snap = walkAX(pid: s.pid, maxDepth: 14, maxNodes: 2000,
+                          includeActions: true, skipMenuBar: true, windowID: s.windowId)
+        saveSnapshot(snap)
+        let exact = args.flag("exact")
+        let needle = text.lowercased()
+        let hit = snap.items.first { item in
+            let candidates = [item.title, item.value, item.desc, item.identifier].map { $0.lowercased() }
+            return exact ? candidates.contains(needle) : candidates.joined(separator: " ").contains(needle)
         }
+        guard let target = hit else {
+            emitError(CUError.noPressableElement, "没找到文本为「\(text)」的元素")
+        }
+        preResolved = elementAt(pid: s.pid, path: target.path, windowID: s.windowId)
+        guard let position = target.pos, let size = target.size else {
+            emitError(CUError.noPressableElement, "元素没有坐标")
+        }
+        point = CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
         targetDesc = ["matchedText": text, "experience": expStatus]
     } else {
         point = mousePointFromArgs(args)
         targetDesc = ["x": point.x, "y": point.y]
         expStatus = "coords"
     }
-    if resolveMs == 0 { resolveMs = msSince(tResolve) }
+    guard point.x.isFinite, point.y.isFinite, s.windowFrame.contains(point) else { emitError(CUError.badRequest, "点击位置超出绑定窗口") }
+    let resolveMs = msSince(tResolve)
 
     enforceGuard(pid: s.pid, action: "session click")
 
     // ---------- 2) 执行 ----------
     var opts = ActionOptions()
+    opts.trackFocus = args.flag("focus-check")
     opts.showCursor = showCursor
+    opts.ghostOwner = GhostSessionOwner(s)
     opts.cursorMode = cursorMode
     opts.verify = verify
     opts.allowAX = (args.str("mode") ?? "auto") != "targeted"
     opts.preResolved = preResolved
-    opts.observeElement = observeEl
-    // 观测超时自适应：只在真的要用事件驱动时才去查经验里的失败计数。
-    // （之前无条件查一次，等于命中路径跑了两遍经验查找，反而比不命中更慢。）
-    if observeEl != nil {
-        let prevFail = expLookup(app: s.bundleId, pid: s.pid, intent: "click",
-                                 label: learnLabel)?.entry.observeFail ?? 0
-        opts.observeTimeoutMs = args.int("timeout") ?? (prevFail > 0 ? 150 : 400)
-    }
-    opts.baselineFingerprint = s.lastFingerprint.isEmpty ? nil : s.lastFingerprint
     opts.appBundle = s.bundleId
     // 显式期望（v0.4.3）：`--expect 7 --expect-el role:AXStaticText`
     // 有它就按「结果对不对」裁决；没有才退回「UI 变没变」的弱判据。
@@ -636,53 +701,20 @@ private func sessionClick(_ args: Args) {
     let outcome = performAgentAction(global: point, pid: s.pid, windowId: s.windowId,
                                      windowFrame: s.windowFrame, label: label, options: opts)
 
-    // ---------- 3) 学习 ----------
-    // 写经验的条件：
-    //   a) 界面确实变了 —— 最强证据
-    //   b) AXPress 返回成功但界面无差异 —— 元素找对了（应用接受了语义动作），
-    //      只是这次操作幂等（如重复点「全部清除」）。路径仍然值得记，
-    //      否则幂等按钮永远学不到，每次都退回全树遍历。
-    // 反例（不学）：targeted 兜底成功但界面没变 —— 无法确认点对了地方。
-    let learnedOK = (outcome.changed == true)
-        || (outcome.mode == "ax" && outcome.changed == false)
-        || (outcome.result == "already_satisfied")
-    if verify, learnedOK, let path = prePath, !learnLabel.isEmpty {
-        var learnedObserve = observePath
-        if learnedObserve == nil, let before = snapBefore {
-            // 冷启动顺手学会「该盯哪个元素」：下次验证直接监听它
-            let after = walkAX(pid: s.pid, maxDepth: 14, maxNodes: 2000,
-                               includeActions: false, skipMenuBar: true)
-            learnedObserve = detectChangedPath(before: before, after: after)
-        }
-        expLearn(app: s.bundleId, pid: s.pid, intent: "click",
-                 label: learnLabel, role: learnRole, identifier: learnIdentifier,
-                 path: path, element: preResolved ?? appElement(s.pid),
-                 windowFrame: s.windowFrame, actionMode: outcome.mode,
-                 validation: outcome.changed == true
-                     ? (learnedObserve == nil ? "fingerprint" : "axvalue")
-                     : "axpress-only",
-                 observePath: learnedObserve, latencyMs: Int(outcome.timing.total))
-    } else if verify, outcome.changed == false, expStatus.hasPrefix("hit") {
-        expRecordFailure(app: s.bundleId, intent: "click",
-                         label: learnLabel, role: learnRole, identifier: learnIdentifier)
+    if verify, let scope = experienceScope, let target = experienceTarget {
+        expRecord(in: scope, target: target, reused: reusedExperience,
+                  outcome: outcome, expectation: opts.expectation)
     }
 
     if let fp = outcome.fingerprintAfter { s.lastFingerprint = fp }
-    if observeEl != nil, !learnLabel.isEmpty {
-        // 成功观测一次就清零失败计数；连续 3 次才摘掉观测目标
-        expNoteObserve(app: s.bundleId, intent: "click", label: learnLabel,
-                       role: learnRole, identifier: learnIdentifier,
-                       success: !outcome.observeStale)
-    }
-    s.actionCount += 1
     s.lastVerification = outcome.verification
-    saveSession(s)
+    saveSession(s, action: true)
 
     var timing = outcome.timing
     timing.resolve = resolveMs
     timing.total = msSince(tStart)
 
-    perfLog(["app": s.bundleId, "intent": "click", "label": label,
+    perfLog(["app": s.bundleId, "intent": "click",
              "experience": expStatus, "mode": outcome.mode,
              "verification": outcome.verification, "via": outcome.via,
              "resolveMs": timing.resolve, "dispatchMs": timing.dispatch,
@@ -717,55 +749,60 @@ private func sessionType(_ args: Args) {
     var s = needSession(args)
     _ = refreshSessionWindow(&s)
     guard let text = args.str("text") else { emitError(CUError.badRequest, "需要 --text") }
-    let fpBefore = axFingerprint(pid: s.pid)
-
-    // 策略 1：直接写 AXValue（非激活窗口唯一可靠路径）
-    var written = false
-    var usedIndex: Int? = nil
-    if let idx = args.int("element"), let el = sessionElement(s, index: idx) {
-        let r = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFTypeRef)
-        written = (r == .success)
-        usedIndex = idx
+    enforceGuard(pid: s.pid, action: "session type")
+    var element: AXUIElement?
+    if let index = args.int("element") {
+        element = sessionElement(s, index: index)
     } else {
-        // 自动挑第一个可写的文本类元素（AXTextArea / AXTextField / AXComboBox）
-        let snap = walkAX(pid: s.pid, maxDepth: 14, maxNodes: 1200,
-                          includeActions: false, skipMenuBar: true)
-        saveSnapshot(snap)
-        let roleOK: Set<String> = ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"]
-        if let cand = snap.items.first(where: { roleOK.contains($0.role) }),
-           let el = sessionElement(s, index: cand.index) {
-            let r = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFTypeRef)
-            written = (r == .success)
-            usedIndex = cand.index
+        let snap = walkAX(pid: s.pid, maxDepth: 16, maxNodes: 1200, includeActions: false,
+                          skipMenuBar: true, windowID: s.windowId)
+        let roles: Set<String> = ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"]
+        let editable = snap.items.filter { roles.contains($0.role) && $0.enabled }
+        if editable.count == 1 {
+            element = elementAt(pid: s.pid, path: editable[0].path, windowID: s.windowId)
+        } else if let value = axAttr(appElement(s.pid), kAXFocusedUIElementAttribute),
+                  CFGetTypeID(value) == AXUIElementGetTypeID() {
+            let focus = value as! AXUIElement
+            if roles.contains(axStr(focus, kAXRoleAttribute) ?? ""),
+               elementBelongsToAXWindow(focus, pid: s.pid, windowID: s.windowId) { element = focus }
         }
     }
-
+    guard let target = element, (axStr(target, kAXSubroleAttribute) ?? "") != "AXSecureTextField",
+          elementBelongsToAXWindow(target, pid: s.pid, windowID: s.windowId) else {
+        emitError(CUError.noPressableElement, "请先检查目标窗口并指定可写控件")
+    }
+    let previous = (axAttr(target, kAXValueAttribute) as? String)
     var mode = "axvalue"
-    if !written {
-        // 策略 2：定向键盘（需要目标有 field editor，成功率低，但仍然值得尝试）
-        enforceGuard(pid: s.pid, action: "session type")
-        typeText(text, pid: s.pid)
-        mode = "targeted-keys"
+    if previous != text {
+        var settable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(target, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue {
+            guard AXUIElementSetAttributeValue(target, kAXValueAttribute as CFString, text as CFString) == .success else {
+                emitError("input_unconfirmed", "设置文本未确认，已停止以免重复输入")
+            }
+        } else {
+            guard let focused = axAttr(appElement(s.pid), kAXFocusedUIElementAttribute),
+                  CFGetTypeID(focused) == AXUIElementGetTypeID(), CFEqual(focused, target),
+                  focusedAXWindowMatches(pid: s.pid, windowID: s.windowId),
+                  typeText(text, pid: s.pid, windowID: s.windowId, expectedElement: target) else {
+                emitError("input_unavailable", "无法定向输入到绑定控件")
+            }
+            mode = "targeted-keys"
+        }
     }
-    usleep(160_000)
-    let changed = axFingerprint(pid: s.pid).hash != fpBefore.hash
-    s.actionCount += 1
-    s.lastVerification = changed ? "changed" : "no_observable_change"
-    saveSession(s)
-
-    var out: [String: Any] = ["ok": true, "session": s.id, "mode": mode, "chars": text.count,
-                              "element": usedIndex ?? -1, "verification": s.lastVerification,
-                              "targetActivated": NSRunningApplication(processIdentifier: s.pid)?.isActive ?? false]
-    if !written {
-        out["warning"] = "AXValue 写入失败，已降级为定向键盘；非激活窗口通常收不到按键（需要 field editor）"
-        out["error"] = CUError.noObservableChange
-    }
-    if gJSONMode { emit(out) }
-    else {
-        emitText("✅ typed \(text.count) chars via \(mode)  verify=\(s.lastVerification)")
-        if !written { emitText("   ⚠️ 走了键盘兜底，非激活窗口可能无效") }
-    }
-    exit(0)
+    let start = nowNs()
+    var matched = false
+    repeat {
+        matched = elementBelongsToAXWindow(target, pid: s.pid, windowID: s.windowId)
+            && (axAttr(target, kAXValueAttribute) as? String) == text
+        if matched { break }
+        usleep(20_000)
+    } while msSince(start) < 500
+    s.lastVerification = matched ? (previous == text ? "already_satisfied" : "value_matches") : "value_mismatch"
+    saveSession(s, action: true)
+    if gJSONMode { emit(["ok": matched, "session": s.id, "mode": mode, "chars": text.count,
+                         "verification": s.lastVerification, "targetActivated": NSRunningApplication(processIdentifier: s.pid)?.isActive ?? false]) }
+    else { emitText("输入核验 \\(s.lastVerification)") }
+    exit(matched ? 0 : 3)
 }
 
 // MARK: key
@@ -775,48 +812,67 @@ private func sessionKey(_ args: Args) {
     let spec = args.str("combo") ?? args.str("key") ?? ""
     guard let combo = parseKeyCombo(spec) else { emitError(CUError.badRequest, "无法解析按键: \(spec)") }
     enforceGuard(pid: s.pid, action: "session key \(spec)")
-    let fpBefore = axFingerprint(pid: s.pid)
-    pressKeyCombo(combo, pid: s.pid)
+    let fpBefore = axFingerprint(pid: s.pid, windowID: s.windowId)
+    guard focusedAXWindowMatches(pid: s.pid, windowID: s.windowId),
+          pressKeyCombo(combo, pid: s.pid, windowID: s.windowId) else {
+        emitError("target_window_not_focused", "无法将该组合键限定在所选窗口")
+    }
     usleep(200_000)
-    let changed = axFingerprint(pid: s.pid).hash != fpBefore.hash
-    s.actionCount += 1
+    let fpAfter = axFingerprint(pid: s.pid, windowID: s.windowId)
+    let changed = fpBefore.nodes > 0 && fpAfter.nodes > 0 && fpAfter.hash != fpBefore.hash
     s.lastVerification = changed ? "changed" : "no_observable_change"
-    saveSession(s)
-    var out: [String: Any] = ["ok": true, "session": s.id, "combo": spec, "mode": "targeted-keys",
+    saveSession(s, action: true)
+    var out: [String: Any] = ["ok": changed, "delivered": true, "session": s.id, "combo": spec, "mode": "targeted-keys",
                               "verification": s.lastVerification,
                               "targetActivated": NSRunningApplication(processIdentifier: s.pid)?.isActive ?? false]
     if !changed {
         out["warning"] = "按键已投递但 UI 未变化：非激活窗口通常没有 field editor，依赖 key window 的快捷键不会触发；改用 ax-act / session type"
     }
     if gJSONMode { emit(out) } else { emitText("✅ key \(spec)  verify=\(s.lastVerification)") }
-    exit(0)
+    exit(changed ? 0 : 3)
 }
 
 // MARK: cursor
 
 private func sessionCursor(_ args: Args) {
     let s = needSession(args)
-    guard let x = args.dbl("x"), let y = args.dbl("y") else {
+    guard let x = args.dbl("x"), let y = args.dbl("y"), x.isFinite, y.isFinite,
+          x >= 0, y >= 0, x < s.windowFrame.width, y < s.windowFrame.height else {
         emitError(CUError.badRequest, "需要 --x --y（窗口局部坐标）")
     }
     // 局部坐标 → 屏幕坐标 → 再由 ghost 内部转回局部，保证窗口移动后一致
     let global = windowGlobal(from: CGPoint(x: x, y: y), in: s.windowFrame)
+    guard s.ghostEnabled else { emitError(CUError.badRequest, "会话已禁用光标") }
     let st = ghostGoto(window: s.windowId,
                        local: CGPoint(x: x, y: y),
                        animated: args.flag("animate"),
-                       label: args.str("label") ?? "")
-    let out: [String: Any] = ["ok": st != nil, "session": s.id,
+                       label: args.str("label") ?? "", pid: s.pid,
+                       action: GhostAction(owner: GhostSessionOwner(s)))
+    let moved = st?["ok"] as? Bool == true
+    let out: [String: Any] = ["ok": moved, "session": s.id,
                               "global": ["x": global.x, "y": global.y],
                               "windowLocal": ["x": x, "y": y],
                               "cursor": st ?? ["used": false]]
-    if gJSONMode { emit(out) } else { emitText("✅ cursor → 局部(\(Int(x)),\(Int(y)))") }
-    exit(0)
+    if gJSONMode { emit(out) }
+    else { emitText(moved ? "✅ cursor → 局部(\(x),\(y))" : "❌ 光标移动未完成") }
+    exit(moved ? 0 : 1)
 }
 
 // MARK: verify
 
 private func sessionVerify(_ args: Args) {
     let s = needSession(args)
+    if let selector = args.str("expect-el"), let expected = args.str("expect"), !expected.isEmpty {
+        let state = ExpectedStateVerifier.locate(pid: s.pid, hint: selector, windowID: s.windowId)
+        let match = args.str("match") ?? "equals"
+        guard ["equals", "strict", "contains", "not_equals"].contains(match) else {
+            emitError(CUError.badRequest, "未知校验方式")
+        }
+        let ok = state.found && ExpectedStateVerifier.matches(state.stateValue, expected, mode: match)
+        if gJSONMode { emit(["ok": ok, "matched": ok, "session": s.id, "state": state.dict]) }
+        else { emitText(ok ? "预期状态已确认" : "绑定控件的值未达到预期") }
+        exit(ok ? 0 : 3)
+    }
     let values = sessionTextValues(s)
     var out: [String: Any] = ["ok": true, "session": s.id, "values": values]
     if let expect = args.str("expect") {
@@ -837,29 +893,59 @@ private func sessionVerify(_ args: Args) {
 
 // MARK: end
 
+private func cleanUpSessionGhosts(_ owners: [GhostSessionOwner], remaining: Int) -> [String: Bool] {
+    withGhostLaunchLock { endpoint in
+        let reply = ghostCall(["op": "end", "owners": owners.map(\.dict), "quitIfIdle": remaining == 0],
+                              timeoutMs: 450)
+        let stopped = ghostDaemonStopped(endpoint, wait: reply?["stopping"] as? Bool == true)
+        let current = reply?["owner"].flatMap(GhostSessionOwner.init)
+        let cleared = stopped || (reply?["ok"] as? Bool == true && current.map { !owners.contains($0) } ?? true)
+        return ["cursorCleared": cleared, "cursorHidden": stopped || reply?["shown"] as? Bool == false,
+                "cursorDaemonStopped": stopped]
+    } ?? ["cursorCleared": false, "cursorHidden": false, "cursorDaemonStopped": false]
+}
+
 private func sessionEnd(_ args: Args) {
-    if args.flag("all") {
+    let endingAll = args.flag("all")
+    let id = args.str("id")
+    guard endingAll || id != nil else { emitError(CUError.badRequest, "需要 --id（或 --all）") }
+
+    guard let result = withSessionLock({ () -> (found: Bool, ended: [SessionState], failed: [String], remaining: Int) in
         let list = allSessions()
-        for s in list { try? FileManager.default.removeItem(at: sessionPath(s.id)) }
-        ghostHide()
-        if gJSONMode { emit(["ok": true, "ended": list.map { $0.id }]) }
-        else {
-            // 会话全清后不留 daemon：隐藏只是视觉，进程还活着就是残留
-            _ = ghostCall(["op": "hide"])
-            if ghostDaemonPid() != nil { _ = ghostCall(["op": "quit"]) }
-            _ = pruneStaleSnapshots()
-            emitText("✅ 已结束 \(list.count) 个会话，光标已隐藏")
+        let requested = endingAll ? list : list.filter { $0.id == id }
+        var ended: [SessionState] = []
+        var failed: [String] = []
+        for session in requested {
+            do {
+                try FileManager.default.removeItem(at: sessionPath(session.id))
+                ended.append(session)
+            } catch {
+                failed.append(session.id)
+            }
         }
-        exit(0)
+        return (endingAll || !requested.isEmpty, ended, failed, list.count - ended.count)
+    }) else {
+        emitError("session_storage_failed", "无法获取会话锁")
     }
-    guard let id = args.str("id") else { emitError(CUError.badRequest, "需要 --id（或 --all）") }
-    guard loadSession(id) != nil else { emitError(CUError.sessionNotFound, "会话不存在: \(id)") }
-    try? FileManager.default.removeItem(at: sessionPath(id))
-    let remaining = allSessions().count
-    if remaining == 0 { ghostHide() }
-    if gJSONMode { emit(["ok": true, "ended": id, "remaining": remaining, "cursorHidden": remaining == 0]) }
-    else { emitText("✅ 会话 \(id) 已结束（剩余 \(remaining)）\(remaining == 0 ? "，光标已隐藏" : "")") }
-    exit(0)
+    guard result.found else { emitError(CUError.sessionNotFound, "会话不存在: \(id ?? "")") }
+    let cleanup = cleanUpSessionGhosts(result.ended.map(GhostSessionOwner.init), remaining: result.remaining)
+    if endingAll && ProcessInfo.processInfo.environment["WBCU_SESSION_DIR"] == nil { _ = pruneStaleSnapshots() }
+    let success = result.failed.isEmpty && cleanup["cursorCleared"] == true
+    if gJSONMode {
+        var output: [String: Any] = ["ok": success, "remaining": result.remaining]
+        output["ended"] = endingAll ? result.ended.map(\.id) as Any : result.ended.first?.id as Any
+        if !result.failed.isEmpty { output["failed"] = result.failed }
+        for (key, value) in cleanup { output[key] = value }
+        emit(output)
+    } else {
+        let description = endingAll ? "\(result.ended.count) 个会话" : (result.ended.first?.id ?? "0 个会话")
+        let cursor = cleanup["cursorDaemonStopped"] == true ? "，光标辅助程序已退出"
+            : cleanup["cursorHidden"] == true ? "，光标已隐藏" : ""
+        emitText("已结束 \(description)（剩余 \(result.remaining)）\(cursor)")
+        if !result.failed.isEmpty { emitText("❌ 无法删除会话: \(result.failed.joined(separator: ", "))") }
+        if cleanup["cursorCleared"] != true { emitText("❌ 无法确认会话光标已清理") }
+    }
+    exit(success ? 0 : 1)
 }
 
 // MARK: - 能力探测（给上层做路由决策）

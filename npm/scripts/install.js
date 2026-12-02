@@ -168,7 +168,7 @@ function installSkill(extractDirOverride) {
 
     try {
         fs.mkdirSync(target, { recursive: true });
-        fs.copyFileSync(src, path.join(target, 'SKILL.md'));
+        fs.cpSync(path.dirname(src), target, { recursive: true });
         log(`skill installed: ${path.join(target, 'SKILL.md')}`);
     } catch (e) {
         log(`skill install skipped (${e.message}); copy it manually from ${src}`);

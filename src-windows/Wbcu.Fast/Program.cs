@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
+using Wbcu.Windows.Worker;
 
 namespace Wbcu.Fast;
 
@@ -23,8 +24,9 @@ namespace Wbcu.Fast;
 /// </summary>
 public static class Program
 {
-    private static string PipeName =>
-        "wbcu-worker-" + Environment.UserName.Replace(" ", "_");
+    private static string PipeName => WorkerPipe.Name;
+
+    private sealed record Target(string Hwnd, int? Pid);
 
     public static int Main(string[] argv)
     {
@@ -33,19 +35,24 @@ public static class Program
         if (argv.Length == 0 || argv[0] is "-h" or "--help")
         {
             Console.WriteLine("wbcuf capture --id <session>|--hwnd <0x..> --out <path>");
-            Console.WriteLine("wbcuf ping | status");
+            Console.WriteLine("wbcuf version | ping | status");
             return 0;
         }
 
         var cmd = argv[0];
+        if (cmd == "version")
+        {
+            Console.WriteLine(typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "unknown");
+            return 0;
+        }
         var opt = ParseOptions(argv.Skip(1));
 
         try
         {
             return cmd switch
             {
-                "ping" => Send(new { op = "ping" }, opt),
-                "status" => Send(new { op = "status" }, opt),
+                "ping" => Send(new { op = "ping" }),
+                "status" => Send(new { op = "status" }),
                 "capture" => Capture(opt, t0),
                 "bench" => Bench(opt),
                 _ => Error("unknown_command", $"未知命令：{cmd}"),
@@ -57,73 +64,127 @@ public static class Program
         }
     }
 
-    /// <summary>
-    /// 压力测试：进程内循环连管道，测的是**纯 IPC 往返**（不含进程启动）。
-    ///   wbcuf bench --n 1000 --op ping
-    ///   wbcuf bench --n 100 --op capture --id s2611xxxx
-    /// 输出 P50 / P95 / P99 / 最大 / 失败率。
-    /// </summary>
+    /// <summary>Measure the same read-only request with a new or persistent pipe connection.</summary>
     private static int Bench(Dictionary<string, string> opt)
     {
-        var n = int.TryParse(opt.GetValueOrDefault("n", "1000"), out var v) ? v : 1000;
-        var opName = opt.GetValueOrDefault("op", "ping") ?? "ping";
-        opt.TryGetValue("id", out var sid);
-        opt.TryGetValue("hwnd", out var hwnd);
+        if (!int.TryParse(opt.GetValueOrDefault("n", "1000"), out var n) || n is < 1 or > 10000)
+            return Error("bad_args", "--n 需要 1 到 10000 的整数");
+        var op = opt.GetValueOrDefault("op", "ping");
+        var mode = opt.GetValueOrDefault("connection", "reconnect");
+        if (op is not ("ping" or "status" or "capture") || mode is not ("reuse" or "reconnect"))
+            return Error("bad_args", "仅支持 ping/status/capture 和 reuse/reconnect");
 
-        string? targetHwnd = hwnd;
-        if (string.IsNullOrEmpty(targetHwnd) && !string.IsNullOrEmpty(sid))
-            targetHwnd = ResolveHwndFromSession(sid!);
+        var target = op == "capture" ? ResolveTarget(opt) : null;
+        if (op == "capture" && target is null) return Error("bad_args", "需要有效的 --id 或 --hwnd");
 
+        object payload = target is null ? new { op } : new { op, hwnd = target.Hwnd, expectedPid = target.Pid };
         var times = new List<double>(n);
+        var backendTimes = new List<double>(n);
+        var methods = new Dictionary<string, int>();
         var fails = 0;
+        var staleFrames = 0;
+        var maxFrameAge = 0L;
+        var liveGeneration = 0L;
+        var liveFrame = 0L;
+        var generations = new HashSet<long>();
         var swAll = Stopwatch.StartNew();
+        NamedPipeClientStream? pipe = null;
+        WorkerPipe.Reader? reader = null;
 
-        for (var i = 0; i < n; i++)
+        try
         {
-            object payload = opName switch
+            for (var i = 0; i < n; i++)
             {
-                "capture" => new { op = "capture", hwnd = targetHwnd },
-                "status" => new { op = "status" },
-                _ => new { op = "ping" },
-            };
+                var t = Stopwatch.GetTimestamp();
+                JsonDocument? reply = null;
+                if (mode == "reconnect")
+                {
+                    reply = SendRaw(payload, 300, 3500).Reply;
+                }
+                else
+                {
+                    try
+                    {
+                        if (pipe is null)
+                        {
+                            pipe = WorkerPipe.Client(PipeName);
+                            pipe.Connect(300);
+                            reader = new WorkerPipe.Reader(pipe);
+                        }
+                        reply = WorkerPipe.ExchangeAsync(pipe, reader!, payload, 3500).GetAwaiter().GetResult();
+                    }
+                    catch (Exception ex) when (ex is IOException or InvalidDataException or TimeoutException or OperationCanceledException
+                                               or JsonException or UnauthorizedAccessException)
+                    {
+                        // The next sample is independent. Never reissue a lost request.
+                    }
+                    if (reply is null)
+                    {
+                        pipe?.Dispose();
+                        pipe = null;
+                    }
+                }
 
-            var t = Stopwatch.GetTimestamp();
-            var reply = SendRaw(payload, 300, 8000);
-            var ms = Elapsed(t);
-
-            if (reply == null) fails++;
-            else reply.Dispose();
-
-            times.Add(ms);
+                times.Add(Elapsed(t));
+                using (reply)
+                {
+                    if (reply is null || !IsOk(reply.RootElement))
+                    {
+                        fails++;
+                        continue;
+                    }
+                    var root = reply.RootElement;
+                    if (op == "capture" && root.TryGetProperty("data", out var data))
+                    {
+                        var method = root.GetProperty("method").GetString() ?? "unknown";
+                        methods[method] = methods.GetValueOrDefault(method) + 1;
+                        backendTimes.Add(data.GetProperty("captureMs").GetDouble());
+                        maxFrameAge = Math.Max(maxFrameAge, data.GetProperty("frameAgeMs").GetInt64());
+                        if (data.GetProperty("isStale").GetBoolean()) staleFrames++;
+                        var identityOk = data.GetProperty("targetHwnd").GetString() == target!.Hwnd
+                            && data.GetProperty("targetPid").GetInt32() > 0
+                            && data.GetProperty("dpi").GetInt32() > 0;
+                        if (method == "graphics_capture_live")
+                        {
+                            var generation = data.GetProperty("captureGeneration").GetInt64();
+                            var frame = data.GetProperty("frameId").GetInt64();
+                            identityOk &= generation > 0 && frame > 0
+                                && (generation != liveGeneration || frame >= liveFrame)
+                                && DateTimeOffset.TryParse(data.GetProperty("frameTimestamp").GetString(), out _);
+                            liveGeneration = generation;
+                            liveFrame = frame;
+                            generations.Add(generation);
+                        }
+                        if (!identityOk) fails++;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            pipe?.Dispose();
         }
 
         swAll.Stop();
         times.Sort();
-
-        double Pct(double p)
+        var result = new
         {
-            if (times.Count == 0) return 0;
-            var idx = (int)Math.Ceiling(p / 100.0 * times.Count) - 1;
-            return times[Math.Clamp(idx, 0, times.Count - 1)];
-        }
-
-        var result = new Dictionary<string, object?>
-        {
-            ["ok"] = fails == 0,
-            ["data"] = new Dictionary<string, object?>
+            ok = fails == 0,
+            data = new
             {
-                ["op"] = opName,
-                ["n"] = n,
-                ["fail"] = fails,
-                ["failRate"] = Math.Round(fails * 100.0 / Math.Max(1, n), 2) + "%",
-                ["p50"] = Math.Round(Pct(50), 2),
-                ["p95"] = Math.Round(Pct(95), 2),
-                ["p99"] = Math.Round(Pct(99), 2),
-                ["max"] = Math.Round(times.Count > 0 ? times[^1] : 0, 2),
-                ["min"] = Math.Round(times.Count > 0 ? times[0] : 0, 2),
-                ["avg"] = Math.Round(times.Count > 0 ? times.Average() : 0, 2),
-                ["wallMs"] = Math.Round(swAll.Elapsed.TotalMilliseconds, 1),
-                ["pipe"] = PipeName,
+                op, n, fail = fails, failRate = Math.Round(fails * 100.0 / n, 2) + "%",
+                connection = mode,
+                p50 = Percentile(times, 50),
+                p95 = Percentile(times, 95),
+                p99 = Percentile(times, 99),
+                max = Math.Round(times[^1], 2),
+                min = Math.Round(times[0], 2),
+                avg = Math.Round(times.Average(), 2),
+                backendP50 = Percentile(backendTimes, 50),
+                backendP95 = Percentile(backendTimes, 95),
+                captureMethods = methods, staleFrames, maxFrameAgeMs = maxFrameAge, liveGenerations = generations.Count,
+                wallMs = Math.Round(swAll.Elapsed.TotalMilliseconds, 1),
+                pipe = PipeName,
             },
         };
 
@@ -131,83 +192,78 @@ public static class Program
         return fails == 0 ? 0 : 1;
     }
 
+    private static double Percentile(List<double> values, double percentile)
+    {
+        if (values.Count == 0) return 0;
+        return Math.Round(values.Order().ElementAt((int)Math.Ceiling(values.Count * percentile / 100) - 1), 2);
+    }
+
     private static int Capture(Dictionary<string, string> opt, long t0)
     {
-        opt.TryGetValue("id", out var sid);
-        opt.TryGetValue("hwnd", out var hwndArg);
+        if (opt.ContainsKey("id") && opt.ContainsKey("hwnd"))
+            return Error("bad_args", "只能指定 --id 或 --hwnd");
+        var target = ResolveTarget(opt);
+        if (target is null)
+            return opt.TryGetValue("id", out var sid)
+                ? Error("session_not_found", $"会话 {sid} 不存在或已失效")
+                : Error("bad_args", "需要有效的 --hwnd 或 --id");
 
-        if (string.IsNullOrEmpty(hwndArg) && !string.IsNullOrEmpty(sid))
-        {
-            hwndArg = ResolveHwndFromSession(sid!);
-            if (string.IsNullOrEmpty(hwndArg))
-                return Error("session_not_found", $"会话 {sid} 不存在或已失效");
-        }
-
-        if (string.IsNullOrEmpty(hwndArg))
-            return Error("bad_args", "需要 --id 或 --hwnd");
-
-        opt.TryGetValue("out", out var outPath);
+        var outPath = opt.GetValueOrDefault("out");
         if (string.IsNullOrEmpty(outPath))
         {
             var dir = Path.Combine(Path.GetTempPath(), "wbcu");
-            Directory.CreateDirectory(dir);
-            outPath = Path.Combine(dir, $"shot-{DateTime.Now:HHmmss}-{hwndArg!.Replace("0x", "")}.png");
+            outPath = Path.Combine(dir, $"shot-{DateTime.Now:HHmmss}-{target.Hwnd[2..]}.png");
+        }
+        else
+        {
+            outPath = Path.GetFullPath(outPath);
         }
 
-        var reply = SendRaw(new { op = "capture", hwnd = hwndArg, @out = outPath }, 120);
-        if (reply == null)
+        const int responseMs = 3000;
+        const int connectMs = 120;
+        var (reply, connected) = SendRaw(new
         {
-            return Error("worker_unreachable", "Worker 未运行或管道不可达", exit: 2);
-        }
-
-        using (reply)
+            op = "capture", hwnd = target.Hwnd, expectedPid = target.Pid,
+            @out = outPath,
+            deadlineUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + responseMs + connectMs,
+        }, connectMs, responseMs);
+        if (reply is not null && IsOk(reply.RootElement)
+            && (!reply.RootElement.TryGetProperty("data", out var data)
+                || !data.TryGetProperty("bytes", out var bytes)
+                || !bytes.TryGetInt32(out var length) || length <= 0))
         {
-            var ms = Elapsed(t0);
-            Emit(reply.RootElement, ms, opt.ContainsKey("json") || true);
-            var ok = reply.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean();
-            return ok ? 0 : 1;
+            reply.Dispose();
+            return Error("worker_output_failed", "Worker 未确认 PNG 已写入");
         }
+        return ReplyOrFailure(reply, connected, t0);
     }
 
-    private static int Send(object payload, Dictionary<string, string> opt)
+    private static int Send(object payload)
     {
         var t0 = Stopwatch.GetTimestamp();
-        var reply = SendRaw(payload, 120);
-        if (reply == null) return Error("worker_unreachable", "Worker 未运行或管道不可达", exit: 2);
+        var (reply, connected) = SendRaw(payload, 120, 500);
+        return ReplyOrFailure(reply, connected, t0);
+    }
 
+    private static int ReplyOrFailure(JsonDocument? reply, bool connected, long t0)
+    {
         using (reply)
         {
-            Emit(reply.RootElement, Elapsed(t0), true);
-            return 0;
+            if (!connected) return Error("worker_unreachable", "Worker 未运行或管道不可达", exit: 2);
+            if (reply is null || reply.RootElement.ValueKind != JsonValueKind.Object)
+                return Error("worker_request_failed", "Worker 未返回有效回执");
+            Emit(reply.RootElement, Elapsed(t0));
+            return IsOk(reply.RootElement) ? 0 : 1;
         }
     }
 
-    private static void Emit(JsonElement root, double clientMs, bool asJson)
+    private static bool IsOk(JsonElement root) => root.ValueKind == JsonValueKind.Object
+        && root.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True;
+
+    private static void Emit(JsonElement root, double clientMs)
     {
-        // 在 Worker 返回的 JSON 外层补上客户端侧耗时与传输信息，
-        // 让调用方能区分「Worker 内耗时」和「客户端+传输耗时」。
-        var doc = new Dictionary<string, object?>();
-        foreach (var p in root.EnumerateObject())
-        {
-            doc[p.Name] = p.Value.ValueKind switch
-            {
-                JsonValueKind.Object => JsonSerializer.Deserialize<Dictionary<string, object?>>(p.Value.GetRawText()),
-                JsonValueKind.Array => JsonSerializer.Deserialize<List<object?>>(p.Value.GetRawText()),
-                JsonValueKind.String => p.Value.GetString(),
-                JsonValueKind.Number => p.Value.TryGetInt64(out var l) ? l : p.Value.GetDouble(),
-                JsonValueKind.True => true,
-                JsonValueKind.False => false,
-                _ => null,
-            };
-        }
-
-        doc["transport"] = new Dictionary<string, object?>
-        {
-            ["client"] = "wbcuf",
-            ["clientMs"] = Math.Round(clientMs, 2),
-            ["pipe"] = PipeName,
-        };
-
+        var doc = root.EnumerateObject().ToDictionary(p => p.Name, p => (object?)p.Value);
+        doc["transport"] = new { client = "wbcuf", clientMs = Math.Round(clientMs, 2), pipe = PipeName };
         Console.OutputEncoding = Encoding.UTF8;
         Console.WriteLine(JsonSerializer.Serialize(doc));
     }
@@ -228,59 +284,42 @@ public static class Program
     private static double Elapsed(long t0) =>
         (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
 
-    private static JsonDocument? SendRaw(object payload, int timeoutMs, int readTimeoutMs = 5000)
+    private static (JsonDocument? Reply, bool Connected) SendRaw(object payload, int timeoutMs, int responseMs) =>
+        WorkerPipe.RequestAsync(PipeName, payload, timeoutMs, responseMs).GetAwaiter().GetResult();
+
+    private static Target? ResolveTarget(Dictionary<string, string> options)
     {
-        NamedPipeClientStream? pipe = null;
+        if (options.TryGetValue("hwnd", out var hwnd))
+            return options.ContainsKey("id") ? null : ParseHwnd(hwnd, null);
+        if (!options.TryGetValue("id", out var sid)
+            || sid.Length is not (20 or 32) || sid[0] != 's'
+            || sid.AsSpan(1, 15).IndexOfAnyExceptInRange('0', '9') >= 0
+            || sid.AsSpan(16).IndexOfAnyExcept("0123456789abcdef") >= 0)
+            return null;
+
         try
         {
-            pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.None);
-            pipe.Connect(timeoutMs);
-
-            var writer = new StreamWriter(pipe, new UTF8Encoding(false), 8192, leaveOpen: true) { AutoFlush = true };
-            var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 8192, leaveOpen: true);
-
-            writer.WriteLine(JsonSerializer.Serialize(payload));
-
-            // 读带超时：worker 卡死时不能把调用方一起拖住（v0.6.5 的 150 秒挂死就是这里）
-            var readTask = Task.Run(() =>
-            {
-                try { return reader.ReadLine(); }
-                catch { return null; }
-            });
-
-            if (!readTask.Wait(readTimeoutMs)) return null;
-
-            var line = readTask.Result;
-            return string.IsNullOrWhiteSpace(line) ? null : JsonDocument.Parse(line);
+            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "wbcu", "sessions");
+            using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, sid + ".json")));
+            var root = doc.RootElement;
+            if (root.GetProperty("id").GetString() != sid) return null;
+            var pid = root.GetProperty("pid").GetInt32();
+            return pid > 0 ? ParseHwnd(root.GetProperty("windowHandle").GetString(), pid) : null;
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
+                                   or InvalidOperationException or KeyNotFoundException or FormatException)
         {
             return null;
-        }
-        finally
-        {
-            try { pipe?.Dispose(); } catch { }
         }
     }
 
-    /// <summary>从会话文件里读出目标窗口句柄（与 wbcu 共用同一份 session 存储）。</summary>
-    private static string? ResolveHwndFromSession(string sessionId)
+    private static Target? ParseHwnd(string? hwnd, int? pid)
     {
-        try
-        {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "wbcu", "sessions");
-            var path = Path.Combine(dir, sessionId + ".json");
-            if (!File.Exists(path)) return null;
-
-            using var doc = JsonDocument.Parse(File.ReadAllText(path));
-            return doc.RootElement.TryGetProperty("windowHandle", out var h) ? h.GetString() : null;
-        }
-        catch
-        {
-            return null;
-        }
+        if (string.IsNullOrWhiteSpace(hwnd)) return null;
+        var valid = hwnd.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            ? long.TryParse(hwnd[2..], System.Globalization.NumberStyles.HexNumber, null, out var value)
+            : long.TryParse(hwnd, out value);
+        return valid && value > 0 ? new Target($"0x{value:X}", pid) : null;
     }
 
     private static Dictionary<string, string> ParseOptions(IEnumerable<string> args)

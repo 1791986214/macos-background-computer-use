@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using System.Text;
 using Wbcu.Contract;
 using Wbcu.Windows.Win32;
 
@@ -25,6 +27,54 @@ public static class TargetedInput
     public const string MethodUiaSetValue = "uia_setvalue";
     public const string MethodWmMessage = "wm_message";
     public const string MethodGlobal = "global_input";
+
+    public const string MethodWin32Button = "win32_bm_click";
+
+    // null means no matching standard button. A returned outcome is final, including a timeout.
+    internal static ActionOutcome? TryBackgroundButton(IntPtr window, int expectedPid, Selector selector,
+                                                        bool canVerify, int[]? verifiedPath = null)
+    {
+        if (Native.GetForegroundWindow() == window || !Native.IsWindowVisible(window) || Native.IsIconic(window) ||
+            Native.GetClassName(window) == "#32770" ||
+            Native.GetWindowThreadProcessId(window, out var pid) == 0 || pid != expectedPid)
+            return null;
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        IntPtr button;
+        try { button = Uia.UiaResolver.ResolveUniqueNativeButton(window, selector, pid, verifiedPath); }
+        catch (Cli.CliError) { return null; }
+        if (button == IntPtr.Zero || button == window ||
+            Native.GetWindowThreadProcessId(button, out var childPid) == 0 || childPid != pid ||
+            Native.GetWindowThreadProcessId(window, out var currentPid) == 0 || currentPid != pid ||
+            !IsChild(window, button) || !Native.IsWindowVisible(button) || !IsWindowEnabled(button) ||
+            !string.Equals(Native.GetClassName(button), "Button", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var nativeClass = new StringBuilder(32);
+        // BS_PUSHBUTTON and BS_DEFPUSHBUTTON. Do not send this route to checks, radios or owner-drawn buttons.
+        if (RealGetWindowClassW(button, nativeClass, (uint)nativeClass.Capacity) == 0 ||
+            !string.Equals(nativeClass.ToString(), "Button", StringComparison.OrdinalIgnoreCase) ||
+            (Native.GetWindowLongPtr(button, -16).ToInt64() & 0x0f) is not (0 or 1))
+            return null;
+        if (!canVerify)
+            return ActionOutcome.Fail("后台 Win32 Button 需要显式的唯一状态元素与确定期望值", "requires_verification");
+        if (Native.GetForegroundWindow() == window) return null;
+
+        // Send the documented message to the actual control. No parent notification is synthesized.
+        var delivered = Native.SendMessageTimeoutW(button, 0x00F5, IntPtr.Zero, IntPtr.Zero,
+            Native.SMTO_BLOCK | Native.SMTO_ABORTIFHUNG | 0x0020, 300, out _) != IntPtr.Zero;
+        return new ActionOutcome
+        {
+            Ok = delivered, Delivered = delivered, Method = MethodWin32Button,
+            DispatchMs = clock.Elapsed.TotalMilliseconds,
+            FailureReason = delivered ? "" : "BM_CLICK 未获投递确认，不重发",
+        };
+    }
+
+    [DllImport("user32.dll")] private static extern bool IsChild(IntPtr parent, IntPtr child);
+    [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint RealGetWindowClassW(IntPtr hwnd, StringBuilder name, uint length);
 
     /// <summary>按屏幕坐标点击（已定位到具体点时使用）。</summary>
     public static ActionOutcome ClickAt(IntPtr windowHwnd, int screenX, int screenY, bool allowGlobal)
@@ -73,7 +123,7 @@ public static class TargetedInput
     }
 
     /// <summary>按元素点击：UIA 语义优先，失败才退化为坐标投递。</summary>
-    public static ActionOutcome ClickElement(IntPtr windowHwnd, Selector selector, bool allowGlobal)
+    public static ActionOutcome ClickElement(IntPtr windowHwnd, Selector selector, bool allowGlobal, bool forceUia = false)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
 
@@ -86,9 +136,15 @@ public static class TargetedInput
                 Delivered = true,
                 Method = method,
                 DispatchMs = sw.Elapsed.TotalMilliseconds,
-                Notes = { "通过 UIA 语义 Pattern 执行，未使用坐标、未激活窗口" },
+                Notes = { "通过 UIA 语义 Pattern 执行，未使用坐标" },
             };
         }
+
+        if (forceUia) return ActionOutcome.Fail(fail, method);
+
+        if (method == "uia_unconfirmed")
+            return new ActionOutcome { Method = method, FailureReason = "UIA 动作结果不确定，未重复点击",
+                DispatchMs = sw.Elapsed.TotalMilliseconds };
 
         // 语义路径不可用：记下原因，退化为坐标投递
         var snap = Uia.UiaResolver.Walk(windowHwnd, maxDepth: 16, maxNodes: 2000, includePatterns: false);

@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 
 namespace Wbcu.TestApp.Win32;
 
@@ -34,17 +35,55 @@ internal static class Program
     private const int ID_CANVAS = 108;
 
     private static IntPtr _hwndMain, _hwndCanvas, _hwndResult, _hwndLog;
+    private const uint FocusProbeMessage = 0x8120; // Private, read-only fixture telemetry.
+    private const int FocusProbeCookie = 0x574246;
+    private static int _activated, _deactivated, _focusGained;
+    private static bool _focusInstrumentationReady = true;
+    private static readonly SubclassProc FocusSubclass = CountChildFocus;
     private static int _buttonClicks;
     private static int _canvasClicks;
     private static readonly List<string> LogLines = new();
+    private static readonly uint[] AnimationColors =
+    [
+        0x005F3A1E, 0x003D5A2D, 0x003A1E5F, 0x001E3F4A,
+        0x005F4F1E, 0x005F1E3F, 0x004C8068, 0x00834D26,
+    ];
+    private const uint CoverColor = 0x0028E0E0;
+    private const int AnimationIntervalMs = 240;
+    private static bool _animate;
+    private static bool _cover;
+    private static bool _activatedAtShow;
+    private static string? _statusPath;
+    private static long _sequence = 1;
     private static WndProcDelegate? _mainProc;
     private static WndProcDelegate? _canvasProc;
 
     private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
-    [STAThread]
-    private static void Main()
+    private delegate IntPtr SubclassProc(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam,
+                                         UIntPtr subclassId, UIntPtr referenceData);
+
+    [DllImport("comctl32.dll")]
+    private static extern bool SetWindowSubclass(IntPtr hwnd, SubclassProc proc, UIntPtr id, UIntPtr data);
+    [DllImport("comctl32.dll")]
+    private static extern IntPtr DefSubclassProc(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    private static IntPtr CountChildFocus(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam,
+                                         UIntPtr subclassId, UIntPtr referenceData)
     {
+        if (message == 0x0007) _focusGained++; // WM_SETFOCUS
+        return DefSubclassProc(hwnd, message, wParam, lParam);
+    }
+
+    [STAThread]
+    private static void Main(string[] args)
+    {
+        _animate = args.Contains("--animate", StringComparer.Ordinal);
+        _cover = _animate && args.Contains("--cover", StringComparer.Ordinal);
+        var statusArg = Array.IndexOf(args, "--status-file");
+        if (_animate && statusArg >= 0 && statusArg + 1 < args.Length)
+            _statusPath = Path.GetFullPath(args[statusArg + 1]);
+
         var hInstance = GetModuleHandle(null);
         _mainProc = MainWndProc;
         _canvasProc = CanvasWndProc;
@@ -52,13 +91,42 @@ internal static class Program
         Register(MainClass, _mainProc, hInstance);
         Register(CanvasClass, _canvasProc, hInstance);
 
-        _hwndMain = CreateWindowExW(0, MainClass, "wbcu 测试目标 (Win32)",
-                                    WS_OVERLAPPEDWINDOW, 120, 120, 720, 560,
+        // Target uses the same ordinary unowned top-level style as the default
+        // Win32 fixture. Only the occluder uses persistent nonactivating styles.
+        // The legacy target bit is available solely for a controlled A/B run.
+        var legacyStyle = _animate && args.Contains("--legacy-target-style", StringComparer.Ordinal);
+        var ex = _cover ? WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+            : legacyStyle ? WS_EX_NOACTIVATE : 0;
+        _hwndMain = CreateWindowExW(ex, MainClass, _animate ? AnimationTitle() : "wbcu 测试目标 (Win32)",
+                                    WS_OVERLAPPEDWINDOW, _cover ? 106 : 120, _cover ? 106 : 120,
+                                    _cover ? 748 : 720, _cover ? 588 : 560,
                                     IntPtr.Zero, IntPtr.Zero, hInstance, IntPtr.Zero);
         if (_hwndMain == IntPtr.Zero) return;
 
-        ShowWindow(_hwndMain, SW_SHOW);
+        ShowWindow(_hwndMain, _animate ? SW_SHOWNOACTIVATE : SW_SHOW);
+        if (_animate)
+        {
+            _activatedAtShow = GetForegroundWindow() == _hwndMain;
+            // ShowWindow can inherit the launcher's first-show setting. Make
+            // visibility explicit with a second call that cannot activate.
+            if (!SetWindowPos(_hwndMain, _cover ? new IntPtr(-1) : IntPtr.Zero, 0, 0, 0, 0,
+                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW))
+            {
+                DestroyWindow(_hwndMain);
+                return;
+            }
+            _activatedAtShow |= GetForegroundWindow() == _hwndMain;
+        }
         UpdateWindow(_hwndMain);
+        if (_animate)
+        {
+            PublishAnimationStatus();
+            if (SetTimer(_hwndMain, new UIntPtr(1), AnimationIntervalMs, IntPtr.Zero) == UIntPtr.Zero)
+            {
+                DestroyWindow(_hwndMain);
+                return;
+            }
+        }
 
         while (GetMessageW(out var msg, IntPtr.Zero, 0, 0) > 0)
         {
@@ -83,6 +151,22 @@ internal static class Program
 
     private static IntPtr MainWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
+        if (_animate) return AnimationWndProc(hWnd, msg, wParam, lParam);
+        if (msg == FocusProbeMessage)
+            return new IntPtr(wParam.ToInt64() switch
+            {
+                0 => _focusInstrumentationReady ? FocusProbeCookie : 0,
+                1 => _activated,
+                2 => _deactivated,
+                3 => _focusGained,
+                _ => -1,
+            });
+        if (msg == 0x0006) // WM_ACTIVATE
+        {
+            if ((wParam.ToInt64() & 0xffff) == 0) _deactivated++;
+            else _activated++;
+        }
+        if (msg == 0x0007) _focusGained++; // WM_SETFOCUS on the top-level window.
         switch (msg)
         {
             case WM_CREATE:
@@ -124,6 +208,96 @@ internal static class Program
                 return IntPtr.Zero;
         }
         return DefWindowProcW(hWnd, msg, wParam, lParam);
+    }
+
+    private static string AnimationTitle() => _cover
+        ? "wbcu synthetic WGC cover"
+        : $"wbcu synthetic WGC #{_sequence}";
+
+    private static uint AnimationColor() => _cover ? CoverColor : AnimationColors[(_sequence - 1) % AnimationColors.Length];
+
+    private static IntPtr AnimationWndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        switch (msg)
+        {
+            case 0x0113: // WM_TIMER
+                if (!_cover)
+                {
+                    _sequence++;
+                    SetWindowTextW(hwnd, AnimationTitle());
+                    InvalidateRect(hwnd, IntPtr.Zero, false);
+                    UpdateWindow(hwnd);
+                }
+                PublishAnimationStatus();
+                return IntPtr.Zero;
+            case WM_PAINT:
+                var ps = new PAINTSTRUCT();
+                var hdc = BeginPaint(hwnd, ref ps);
+                GetClientRect(hwnd, out var rect);
+                var brush = CreateSolidBrush((int)AnimationColor());
+                FillRect(hdc, ref rect, brush);
+                DeleteObject(brush);
+                SetBkMode(hdc, 1);
+                SetTextColor(hdc, 0x00FFFFFF);
+                var label = AnimationTitle();
+                TextOutW(hdc, 16, 16, label, label.Length);
+                EndPaint(hwnd, ref ps);
+                return IntPtr.Zero;
+            case WM_ERASEBKGND:
+                return new IntPtr(1);
+            case WM_DESTROY:
+                KillTimer(hwnd, new UIntPtr(1));
+                PostQuitMessage(0);
+                return IntPtr.Zero;
+            default:
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
+
+    private static void PublishAnimationStatus()
+    {
+        if (_statusPath is null || _hwndMain == IntPtr.Zero) return;
+        GetClientRect(_hwndMain, out var rect);
+        var point = new POINT { X = (rect.Right + rect.Left) / 2, Y = (rect.Bottom + rect.Top) / 2 };
+        if (!ClientToScreen(_hwndMain, ref point)) return;
+        var hit = WindowFromPoint(point);
+        GetWindowThreadProcessId(hit, out var hitPid);
+        var caption = new StringBuilder(80);
+        GetWindowTextW(_hwndMain, caption, caption.Capacity);
+        if (!GetWindowRect(_hwndMain, out var outer)) return;
+        var state = new
+        {
+            pid = Environment.ProcessId,
+            hwnd = $"0x{_hwndMain.ToInt64():X}",
+            role = _cover ? "cover" : "target",
+            sequence = _sequence,
+            title = caption.ToString(),
+            observedUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            coveredByPid = hitPid,
+            coveredByHwnd = $"0x{hit.ToInt64():X}",
+            window = new
+            {
+                style = $"0x{unchecked((uint)GetWindowLongW(_hwndMain, -16)):X8}",
+                extendedStyle = $"0x{unchecked((uint)GetWindowLongW(_hwndMain, -20)):X8}",
+                rootHwnd = $"0x{GetAncestor(_hwndMain, 2).ToInt64():X}",
+                ownerHwnd = $"0x{GetWindow(_hwndMain, 4).ToInt64():X}",
+                visible = IsWindowVisible(_hwndMain),
+                minimized = IsIconic(_hwndMain),
+                foreground = GetForegroundWindow() == _hwndMain,
+                activatedAtShow = _activatedAtShow,
+                bounds = new { outer.Left, outer.Top, width = outer.Right - outer.Left, height = outer.Bottom - outer.Top },
+            },
+        };
+        var temp = _statusPath + ".tmp";
+        try
+        {
+            File.WriteAllText(temp, JsonSerializer.Serialize(state));
+            File.Move(temp, _statusPath, overwrite: true);
+        }
+        catch (IOException) { /* A poll may briefly hold the previous file. The next tick republishes. */ }
     }
 
     private static IntPtr CanvasWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
@@ -171,6 +345,8 @@ internal static class Program
             var hwnd = CreateWindowExW(exStyle, cls, text, WS_CHILD | WS_VISIBLE | style,
                                        x, y, w, h, parent, (IntPtr)id, hInstance, IntPtr.Zero);
             SendMessageW(hwnd, (uint)WM_SETFONT, font, (IntPtr)1);
+            if (!SetWindowSubclass(hwnd, FocusSubclass, new UIntPtr(1), UIntPtr.Zero))
+                _focusInstrumentationReady = false;
             return hwnd;
         }
 
@@ -212,6 +388,9 @@ internal static class Program
                                    20, 310, 650, 190, parent, (IntPtr)ID_LOG, hInstance, IntPtr.Zero);
         SendMessageW(_hwndLog, (uint)WM_SETFONT, font, (IntPtr)1);
 
+        if (!SetWindowSubclass(_hwndCanvas, FocusSubclass, new UIntPtr(1), UIntPtr.Zero) ||
+            !SetWindowSubclass(_hwndLog, FocusSubclass, new UIntPtr(1), UIntPtr.Zero))
+            _focusInstrumentationReady = false;
         Refresh();
     }
 
@@ -243,6 +422,13 @@ internal static class Program
     private const int WS_BORDER = 0x00800000;
     private const int WS_VSCROLL = 0x00200000;
     private const int WS_EX_CLIENTEDGE = 0x00000200;
+    private const int WS_EX_NOACTIVATE = 0x08000000;
+    private const int WS_EX_TOPMOST = 0x00000008;
+    private const int WS_EX_TOOLWINDOW = 0x00000080;
+    private const uint SWP_NOSIZE = 0x0001;
+    private const uint SWP_NOMOVE = 0x0002;
+    private const uint SWP_NOACTIVATE = 0x0010;
+    private const uint SWP_SHOWWINDOW = 0x0040;
     private const int ES_MULTILINE = 0x0004;
     private const int ES_READONLY = 0x0800;
     private const int ES_AUTOVSCROLL = 0x0040;
@@ -254,6 +440,7 @@ internal static class Program
     private const int LBS_NOTIFY = 0x0001;
     private const int SS_LEFT = 0x00000000;
     private const int SW_SHOW = 5;
+    private const int SW_SHOWNOACTIVATE = 4;
     private const uint WM_CREATE = 0x0001;
     private const uint WM_DESTROY = 0x0002;
     private const uint WM_COMMAND = 0x0111;
@@ -304,6 +491,42 @@ internal static class Program
         public int fRestore, fIncUpdate;
         public IntPtr rgbReserved0, rgbReserved1, rgbReserved2, rgbReserved3;
     }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int GetWindowLongW(IntPtr hwnd, int index);
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr hwnd, uint relation);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern UIntPtr SetTimer(IntPtr hwnd, UIntPtr id, uint interval, IntPtr callback);
+    [DllImport("user32.dll")]
+    private static extern bool KillTimer(IntPtr hwnd, UIntPtr id);
+    [DllImport("user32.dll")]
+    private static extern bool DestroyWindow(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+    [DllImport("user32.dll")]
+    private static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(IntPtr hwnd, StringBuilder buffer, int length);
+    [DllImport("gdi32.dll")]
+    private static extern int SetBkMode(IntPtr hdc, int mode);
+    [DllImport("gdi32.dll")]
+    private static extern uint SetTextColor(IntPtr hdc, uint color);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandle(string? name);

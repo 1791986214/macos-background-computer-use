@@ -1,6 +1,6 @@
 using Wbcu.Contract;
 using Wbcu.Windows.Discovery;
-using Wbcu.Windows.Win32;
+using Wbcu.Windows.Ghost;
 
 namespace Wbcu.Windows.Session;
 
@@ -27,7 +27,7 @@ public static class SessionStore
             AppName = window.ProcessName,
             PackageFamily = window.PackageFamily,
             WindowClass = window.Class,
-            Title = window.Title,
+            Title = "", // Display titles may contain private document and chat text.
             Frame = new double[] { window.Frame.Left, window.Frame.Top, window.Frame.Width, window.Frame.Height },
             Dpi = window.Dpi,
             Scale = window.Scale,
@@ -36,29 +36,52 @@ public static class SessionStore
             Uses = 1,
             WindowState = window.Minimized ? "minimized" : window.Maximized ? "maximized" : "normal",
             Ghost = ghost,
-            GhostPipe = ghost ? GhostPipeName(window.HwndHex) : "",
         };
-        Save(rec);
+        if (ghost) rec.GhostPipe = GhostClient.PipeName(rec.Id);
+        Write(rec, overwrite: false);
         return rec;
     }
 
-    public static string GhostPipeName(string windowHandle) =>
-        "wbcu-ghost-" + Paths.SafeFileName(windowHandle);
-
-    public static void Save(SessionRecord rec)
+    private static void Write(SessionRecord rec, bool overwrite)
     {
         var path = Paths.SessionFile(rec.Id);
-        File.WriteAllText(path, Json.Serialize(rec, pretty: true));
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temp, Json.Serialize(rec, pretty: true));
+            File.Move(temp, path, overwrite);
+        }
+        finally
+        {
+            try { File.Delete(temp); } catch { }
+        }
     }
+
+    internal static T WithLock<T>(string id, Func<T> operation, T busy)
+    {
+        using var mutex = new Mutex(false, @"Local\wbcu-session-" + id);
+        if (!GhostClient.TryAcquire(mutex, 3000)) return busy;
+        try { return operation(); }
+        finally { mutex.ReleaseMutex(); }
+    }
+
+    public static void AddNote(string id, string note) => WithLock(id, () =>
+    {
+        var rec = Load(id);
+        if (rec == null) return false;
+        rec.Notes.Add(note);
+        Write(rec, overwrite: true);
+        return true;
+    }, busy: false);
 
     public static SessionRecord? Load(string? id)
     {
-        if (string.IsNullOrWhiteSpace(id)) return null;
+        if (!Paths.IsSessionId(id)) return null;
         var path = Paths.SessionFile(id!);
-        if (!File.Exists(path)) return null;
         try
         {
-            return Json.Deserialize<SessionRecord>(File.ReadAllText(path));
+            var rec = Json.Deserialize<SessionRecord>(File.ReadAllText(path));
+            return rec?.Id == id ? rec : null;
         }
         catch
         {
@@ -66,49 +89,46 @@ public static class SessionStore
         }
     }
 
-    public static List<SessionRecord> List()
-    {
-        var list = new List<SessionRecord>();
-        foreach (var f in Directory.EnumerateFiles(Paths.Sessions, "*.json"))
-        {
-            try
-            {
-                var rec = Json.Deserialize<SessionRecord>(File.ReadAllText(f));
-                if (rec != null) list.Add(rec);
-            }
-            catch { }
-        }
-        return list.OrderByDescending(r => r.LastUsedAt).ToList();
-    }
+    public static IEnumerable<string> Ids() => Directory.EnumerateFiles(Paths.Sessions, "*.json")
+        .Select(Path.GetFileNameWithoutExtension).Where(Paths.IsSessionId)!;
 
-    public static bool End(string id)
+    public static List<SessionRecord> List() => Ids().Select(Load).OfType<SessionRecord>()
+        .OrderByDescending(r => r.LastUsedAt).ToList();
+
+    public sealed record CloseResult(bool Ended, bool GhostStopped, string GhostDetail, string? Error = null);
+
+    public static CloseResult End(string id) => WithLock(id, () =>
     {
-        var path = Paths.SessionFile(id);
-        if (!File.Exists(path)) return false;
+        var rec = Load(id);
+        if (rec == null) return new CloseResult(false, false, "", "无法读取会话");
+        var (stopped, detail) = rec.Ghost ? GhostClient.Stop(rec.GhostPipe, id) : (true, "未启用");
+        if (!stopped) return new CloseResult(false, false, detail, "覆盖层清理失败，会话保留");
         try
         {
-            File.Delete(path);
-            return true;
+            File.Delete(Paths.SessionFile(id));
+            return new CloseResult(true, true, detail);
         }
-        catch
-        {
-            return false;
-        }
-    }
+        catch (Exception ex) { return new CloseResult(false, true, detail, ex.Message); }
+    }, busy: new CloseResult(false, false, "", "会话正忙"));
 
-    public static int EndAll()
+    /// <summary>显式启动时启用 Ghost，或在旧覆盖层退出后切换到会话专属管道。</summary>
+    public static (SessionRecord? Rec, string Error) EnableGhost(string id) => WithLock(id, () =>
     {
-        var n = 0;
-        foreach (var f in Directory.EnumerateFiles(Paths.Sessions, "*.json").ToList())
-        {
-            try { File.Delete(f); n++; } catch { }
-        }
-        return n;
-    }
+        var rec = Load(id);
+        if (rec == null) return ((SessionRecord?)null, "会话已关闭");
+        var pipe = GhostClient.PipeName(id);
+        if (rec.Ghost && rec.GhostPipe == pipe) return (rec, "");
+        if (rec.Ghost && GhostClient.Stop(rec.GhostPipe, id) is (false, var detail))
+            return ((SessionRecord?)null, detail);
+        rec.Ghost = true;
+        rec.GhostPipe = pipe;
+        Write(rec, overwrite: true);
+        return (rec, "");
+    }, busy: (null, "会话正忙"));
 
     /// <summary>
     /// 清理失效会话：目标进程已退出，或窗口句柄已无效，或超过保留时间。
-    /// 只删记录，不碰任何运行中的进程。
+    /// 先清理会话所拥有的资源，再删除记录。
     /// </summary>
     public static (List<string> Removed, int Kept) Prune(TimeSpan maxAge, bool dryRun)
     {
@@ -121,14 +141,13 @@ public static class SessionStore
             {
                 stale = true;
             }
-            if (!stale && !WindowEnumerator.TryParseHwnd(rec.WindowHandle, out _))
+            if (!stale && WindowEnumerator.Get(rec.WindowHandle)?.Pid != rec.Pid)
             {
                 stale = true;
             }
 
-            if (stale)
+            if (stale && (dryRun || End(rec.Id).Ended))
             {
-                if (!dryRun) End(rec.Id);
                 removed.Add(rec.Id);
             }
             else
@@ -143,6 +162,35 @@ public static class SessionStore
     /// 取会话并校验它还有效。失效时抛出带 session_stale 的 CliError，
     /// 而不是拿着一个死 HWND 继续操作（那会得到一堆莫名其妙的失败）。
     /// </summary>
+    public static SessionRecord Rebind(string id, string hwnd)
+    {
+        if (!Paths.IsSessionId(id)) throw new Cli.CliError(ErrorCodes.NoSession, "无效会话");
+        var result = WithLock<SessionRecord?>(id, () =>
+        {
+            var old = Load(id) ?? throw new Cli.CliError(ErrorCodes.NoSession, "会话已结束");
+            var window = WindowEnumerator.Get(hwnd);
+            if (window == null || string.IsNullOrEmpty(old.Executable) ||
+                !string.Equals(old.Executable, window.Exe, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(old.PackageFamily, window.PackageFamily, StringComparison.OrdinalIgnoreCase))
+                throw new Cli.CliError(ErrorCodes.SessionStale, "目标窗口不属于原应用或已关闭");
+            if (window.HwndHex == old.WindowHandle && window.Pid == old.Pid) return old;
+
+            // Use a new owner ID: late feedback sent to the previous pipe cannot affect this window.
+            var next = Create(window, ghost: false);
+            var closed = End(id);
+            if (!closed.Ended) {
+                End(next.Id);
+                throw new Cli.CliError(ErrorCodes.SessionStale, "旧会话资源未释放");
+            }
+            if (old.Ghost) {
+                var (enabled, _) = EnableGhost(next.Id);
+                if (enabled != null) return enabled;
+            }
+            return next;
+        }, busy: null);
+        return result ?? throw new Cli.CliError(ErrorCodes.SessionStale, "会话正忙");
+    }
+
     public static (SessionRecord Rec, WindowInfo Window) Require(string? id)
     {
         var rec = Load(id);
@@ -174,12 +222,20 @@ public static class SessionStore
                 Cli.ExitCodes.TargetNotFound);
         }
 
-        rec.LastUsedAt = DateTime.UtcNow.ToString("O");
-        rec.Uses++;
-        rec.Frame = new double[] { win.Frame.Left, win.Frame.Top, win.Frame.Width, win.Frame.Height };
-        rec.WindowState = win.Minimized ? "minimized" : win.Maximized ? "maximized" : "normal";
-        Save(rec);
+        var updated = WithLock(rec.Id, () =>
+        {
+            var current = Load(rec.Id);
+            if (current == null) return null;
+            current.LastUsedAt = DateTime.UtcNow.ToString("O");
+            current.Uses++;
+            current.Frame = new double[] { win.Frame.Left, win.Frame.Top, win.Frame.Width, win.Frame.Height };
+            current.WindowState = win.Minimized ? "minimized" : win.Maximized ? "maximized" : "normal";
+            Write(current, overwrite: true);
+            return current;
+        }, busy: null);
 
-        return (rec, win);
+        if (updated == null)
+            throw new Cli.CliError(ErrorCodes.NoSession, $"会话 {rec.Id} 已关闭或正忙", Cli.ExitCodes.TargetNotFound);
+        return (updated, win);
     }
 }

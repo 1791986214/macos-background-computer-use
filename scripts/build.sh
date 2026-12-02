@@ -54,11 +54,17 @@ echo "built: $OUT  (sdk=$(basename "$SDK"), files=${#SOURCES[@]})"
 # 用「事后把前台还回去」去补是错的：抢的那一下用户已经感觉到了，
 # 而且还原时机一旦有偏差，会把焦点还给错误的应用（实测还成了 ChatGPT）。
 make_overlay_bundle() {
-  local app="$REPO_DIR/build/ThirdHandOverlay.app"
+  local output_dir app
+  output_dir="$(cd "$(dirname "$OUT")" && pwd)"
+  if [ "$output_dir" = "$REPO_DIR/bin" ]; then
+    app="$REPO_DIR/build/ThirdHandOverlay.app"
+  else
+    app="$output_dir/ThirdHandOverlay.app"
+  fi
   rm -rf "$app"
   mkdir -p "$app/Contents/MacOS"
   cp "$OUT" "$app/Contents/MacOS/wbcu"
-  cat > "$app/Contents/Info.plist" <<'PLIST'
+  cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -66,14 +72,15 @@ make_overlay_bundle() {
 <key>CFBundleIdentifier</key><string>com.workbuddy.thirdhand.overlay</string>
 <key>CFBundleExecutable</key><string>wbcu</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.5.2</string>
+<key>CFBundleShortVersionString</key><string>$("$OUT" version)</string>
 <key>LSUIElement</key><true/>
+<key>WBCUGhostProtocol</key><integer>2</integer>
 <key>LSBackgroundOnly</key><false/>
 <key>NSHighResolutionCapable</key><true/>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 </dict></plist>
 PLIST
-  codesign --force --sign - "$app" 2>/dev/null || true
+  codesign --force --sign - "$app"
   echo "built overlay: $app (LSUIElement, 不参与应用切换)"
 }
 make_overlay_bundle

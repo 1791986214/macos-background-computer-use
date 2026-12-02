@@ -45,3 +45,7 @@ npm/node_modules/
 
 # 本地预览（不入库）
 readme-preview.html
+
+# Python 测试与本地工具的解释器缓存
+__pycache__/
+*.py[cod]

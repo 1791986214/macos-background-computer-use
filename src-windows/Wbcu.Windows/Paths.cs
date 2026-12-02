@@ -55,9 +55,14 @@ public static class Paths
     {
         var stamp = DateTime.UtcNow.ToString("yyMMddHHmmss");
         var tail = Math.Abs((pid * 31 + windowHandle.GetHashCode()) % 997);
-        var rnd = Convert.ToHexString(RandomNumberGenerator.GetBytes(2)).ToLowerInvariant();
+        var rnd = Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
         return $"s{stamp}{tail:000}{rnd}";
     }
+
+    public static bool IsSessionId(string? id) =>
+        id is { Length: 20 or 32 } && id[0] == 's'
+        && id.AsSpan(1, 15).IndexOfAnyExceptInRange('0', '9') < 0
+        && id.AsSpan(16).IndexOfAnyExcept("0123456789abcdef") < 0;
 
     public static string SafeFileName(string s)
     {

@@ -321,8 +321,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         // 给每个控件一个稳定的 AX 标识，便于按名字精确定位（不靠坐标/文本）
         for (name, v) in targets { v.setAccessibilityIdentifier(name) }
 
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if CommandLine.arguments.contains("--background") {
+            window.orderBack(nil)
+        } else {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.publishTargets() }
         Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in self.publishTargets() }
@@ -340,6 +344,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         let v = NSView(frame: NSRect(origin: .zero, size: r.size))
         v.wantsLayer = true
         v.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.9).cgColor
+        let decoy = NSTextField(labelWithString: "second-window-only")
+        decoy.setAccessibilityIdentifier("secondaryState")
+        decoy.frame = NSRect(x: 12, y: 40, width: 190, height: 25)
+        v.addSubview(decoy)
         w.contentView = v
         w.orderFront(nil)
         secondWindow = w
@@ -378,6 +386,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         case "minimize": window.miniaturize(nil)
         case "deminimize": window.deminiaturize(nil)
         case "hide": window.orderOut(nil)
+        case "reset-count":
+            clickCount = 0
+            counterLabel.stringValue = "count = 0"
         case "show": window.makeKeyAndOrderFront(nil)
         case "secondWindow": openSecondWindow()
         case "closeSecond": secondWindow?.orderOut(nil); secondWindow = nil

@@ -19,6 +19,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Wbcu.Contract\Wbcu.Contract.csproj" />
+    <Compile Include="..\Wbcu.Windows\Worker\WorkerPipe.cs" Link="WorkerPipe.cs" />
+    <Compile Include="..\Wbcu.Windows\Capture\WgcFrameClock.cs" Link="WgcFrameClock.cs" />
   </ItemGroup>
 
 </Project>

@@ -1,371 +1,339 @@
 import Foundation
 import AppKit
 import ApplicationServices
+import Darwin
 
-// MARK: - ThirdHandAppExperienceMemory
-//
-// 目标：同一个应用第二次操作时，不必再整棵树扫一遍找元素。
-//
-// 做法：第一次成功操作后，把「目标元素的 AX 路径 + 身份特征」存下来；
-// 下次先按路径 O(depth) 回查（通常 5~6 跳），再用 identifier/role/label 校验。
-// 校验不过就当作没命中，退回完整遍历 —— 宁慢勿错。
-//
-// 隐私红线：
-//   * 不存窗口标题、不存截图、不存任何文本内容
-//   * label 只存 UI 控件自身标签（"7"、"全部清除"），不涉及用户文档内容
-//   * 库文件在 ~/.wbcu/ 本地，不上传、不进仓库
+let EXPERIENCE_SCHEMA_VERSION = 2
 
-let EXPERIENCE_SCHEMA_VERSION = 1
+// Only fixed AX role names and numeric structure enter the database.
+private let expPressRoles: Set<String> = [
+    "AXButton", "AXCheckBox", "AXDisclosureTriangle", "AXMenuButton", "AXPopUpButton", "AXRadioButton"
+]
+private let expContainerRoles: Set<String> = [
+    "AXCell", "AXDialog", "AXDocument", "AXGenericElement", "AXGroup", "AXList", "AXOutline",
+    "AXRadioGroup", "AXRow", "AXScrollArea", "AXSheet", "AXSplitGroup", "AXTabGroup", "AXTable",
+    "AXToolbar", "AXWebArea", "AXWindow"
+]
 
-// MARK: 数据结构
+struct ExpNode: Codable, Equatable {
+    let role: String
+    let childCount: Int
+}
 
 struct ExpEntry: Codable {
-    var key: String
-    var intent: String              // "click"
-    var label: String
-    var role: String
-    var identifier: String
-    var path: [Int]                 // AX 路径（与 walkAX 的 childrenForWalk 顺序一致）
-    var relRect: [Double]           // 相对窗口的归一化矩形 [x,y,w,h]
-    var windowSize: [Double]
-    var actionMode: String          // "ax" | "targeted"
-    var validation: String          // "axvalue" | "fingerprint"
-    var observePath: [Int]?         // 验证时监听哪个元素的值变化
-    /// 观测超时次数。可选类型以兼容旧经验文件（缺失时按 0 处理）。
-    /// 单次超时可能只是「这次操作本来就没变化」，连续超时才是「盯错了元素」。
-    var observeFail: Int?
-    var successCount: Int
-    var failureCount: Int
-    var recentLatencyMs: [Int]
-    var lastVerifiedAt: Double
-    var status: String              // candidate | verified | stable
+    let path: [Int]
+    let structure: [ExpNode]
+    var successCount = 0
+    var failureCount = 0
+    var recentLatencyMs: [Int] = []
+    var lastVerifiedAt: Double = 0
+
+    var status: String {
+        if successCount >= 6 && failureCount == 0 { return "stable" }
+        return successCount >= 3 ? "verified" : "candidate"
+    }
 
     var confidence: Double {
         let total = successCount + failureCount
         guard total > 0 else { return 0 }
-        let base = Double(successCount) / Double(total)
-        let sample = min(1.0, Double(successCount) / 6.0)   // 样本量修正
-        return (base * 0.7 + sample * 0.3 * base)
+        return Double(successCount) / Double(total) * (0.7 + min(1, Double(successCount) / 6) * 0.3)
     }
 
     var medianLatencyMs: Int {
-        guard !recentLatencyMs.isEmpty else { return 0 }
-        let s = recentLatencyMs.sorted()
-        return s[s.count / 2]
+        let sorted = recentLatencyMs.sorted()
+        return sorted.isEmpty ? 0 : sorted[sorted.count / 2]
     }
 }
 
 struct ExpApp: Codable {
-    var bundleId: String
-    var appVersion: String
-    var lastUpdated: Double
-    var entries: [String: ExpEntry]
+    let appVersion: String
+    var entries: [String: ExpEntry] = [:]
 }
 
 struct ExpDB: Codable {
-    var schemaVersion: Int
-    var apps: [String: ExpApp]
+    let schemaVersion: Int
+    var apps: [String: ExpApp] = [:]
 }
 
-// MARK: 存储
-
-func expPath() -> URL { stateDir().appendingPathComponent("experience.json") }
-
-func expLoad() -> ExpDB {
-    guard let d = try? Data(contentsOf: expPath()),
-          let db = try? JSONDecoder().decode(ExpDB.self, from: d) else {
-        return ExpDB(schemaVersion: EXPERIENCE_SCHEMA_VERSION, apps: [:])
+private func expDirectory() -> URL {
+    if let path = ProcessInfo.processInfo.environment["WBCU_EXPERIENCE_DIR"], path.hasPrefix("/") {
+        return URL(fileURLWithPath: path, isDirectory: true)
     }
-    // 版本迁移：旧 schema 不兼容时先备份再重建，绝不静默丢数据
-    if db.schemaVersion != EXPERIENCE_SCHEMA_VERSION {
-        let bak = expPath().appendingPathExtension("v\(db.schemaVersion).bak")
-        try? FileManager.default.copyItem(at: expPath(), to: bak)
-        return ExpDB(schemaVersion: EXPERIENCE_SCHEMA_VERSION, apps: [:])
+    return stateDir().appendingPathComponent("experience", isDirectory: true)
+}
+private func expPath() -> URL { expDirectory().appendingPathComponent("v2.json") }
+
+private func expLoad() -> ExpDB {
+    guard let data = try? Data(contentsOf: expPath()),
+          let db = try? JSONDecoder().decode(ExpDB.self, from: data),
+          db.schemaVersion == EXPERIENCE_SCHEMA_VERSION else {
+        return ExpDB(schemaVersion: EXPERIENCE_SCHEMA_VERSION)
     }
     return db
 }
 
-func expSave(_ db: ExpDB) {
-    let enc = JSONEncoder()
-    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-    if let d = try? enc.encode(db) { try? d.write(to: expPath()) }
-}
-
-func expKey(intent: String, label: String, role: String, identifier: String) -> String {
-    // identifier 优先：它是开发者显式给出的稳定锚点，比展示文本可靠
-    let anchor = identifier.isEmpty ? label : identifier
-    return "\(intent)|\(anchor)|\(role)"
-}
-
-func appVersion(_ pid: pid_t) -> String {
-    guard let app = NSRunningApplication(processIdentifier: pid),
-          let url = app.bundleURL,
-          let bundle = Bundle(url: url) else { return "" }
-    let v = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-    let b = bundle.infoDictionary?["CFBundleVersion"] as? String ?? ""
-    return v.isEmpty ? b : "\(v)(\(b))"
-}
-
-// MARK: 匹配与校验
-
-struct ExpHit {
-    var entry: ExpEntry
-    var element: AXUIElement
-    var resolveMs: Double
-}
-
-/// 按路径回查并用身份特征校验。校验不过返回 nil（视为未命中）。
-func expResolve(_ entry: ExpEntry, pid: pid_t) -> AXUIElement? {
-    guard !entry.path.isEmpty, let el = elementAt(pid: pid, path: entry.path) else { return nil }
-    let role = axStr(el, kAXRoleAttribute) ?? ""
-    guard role == entry.role else { return nil }              // 角色变了 → 布局已变
-    if !entry.identifier.isEmpty {
-        let id = axStr(el, "AXIdentifier") ?? ""
-        guard id == entry.identifier else { return nil }
-    } else if !entry.label.isEmpty {
-        let title = axStr(el, kAXTitleAttribute) ?? ""
-        let desc = axStr(el, kAXDescriptionAttribute) ?? ""
-        let val = axStr(el, kAXValueAttribute) ?? ""
-        guard [title, desc, val].contains(where: { $0 == entry.label }) else { return nil }
+private func expWithLock(_ update: () throws -> Void) throws {
+    let directory = expDirectory()
+    if mkdir(directory.path, 0o700) != 0 {
+        // Other sessions reuse this directory and may create it concurrently.
+        // Never follow a final-component symbolic link into a different store.
+        guard errno == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var existing = stat()
+        guard lstat(directory.path, &existing) == 0,
+              existing.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else { throw POSIXError(.ENOTDIR) }
     }
-    // 尺寸合理性：0 尺寸通常意味着元素已折叠/隐藏
-    if let s = axSize(el, kAXSizeAttribute), s.width < 1 || s.height < 1 { return nil }
-    return el
+    let lock = directory.appendingPathComponent("write.lock")
+    let descriptor = open(lock.path, O_WRONLY | O_CREAT | O_NOFOLLOW, 0o600)
+    guard descriptor >= 0 else { throw POSIXError(.EIO) }
+    defer { close(descriptor) }
+    while flock(descriptor, LOCK_EX) != 0 {
+        guard errno == EINTR else { throw POSIXError(.EIO) }
+    }
+    try update()
 }
 
-/// 带校验的查找：调用方已知道 pid，避免重复解析应用
-func expLookup(app: String, pid: pid_t, intent: String, label: String,
-               role: String = "") -> ExpHit? {
-    let db = expLoad()
-    guard let a = db.apps[app] else { return nil }
-    let t0 = nowNs()
-    var candidates: [ExpEntry] = []
-    if !role.isEmpty {
-        let k = expKey(intent: intent, label: label, role: role, identifier: "")
-        if let e = a.entries[k] { candidates.append(e) }
-    }
-    for e in a.entries.values where e.intent == intent
-        && (e.label == label || e.identifier == label)
-        && !candidates.contains(where: { $0.key == e.key }) {
-        candidates.append(e)
-    }
-    for e in candidates.sorted(by: { $0.confidence > $1.confidence }) {
-        if let el = expResolve(e, pid: pid) {
-            return ExpHit(entry: e, element: el, resolveMs: msSince(t0))
+private func expSave(_ db: ExpDB) throws {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    try encoder.encode(db).write(to: expPath(), options: .atomic)
+}
+
+func expClear(app: String?) throws {
+    try expWithLock {
+        if let app {
+            var db = expLoad()
+            if db.apps.removeValue(forKey: app) != nil { try expSave(db) }
+        } else if FileManager.default.fileExists(atPath: expPath().path) {
+            try FileManager.default.removeItem(at: expPath())
         }
     }
-    return nil
 }
 
-func expPidFor(app: String) -> pid_t? {
-    findRunningApp(app)?.processIdentifier
-}
-
-// MARK: 学习
-
-func expLearn(app: String, pid: pid_t,
-              intent: String, label: String, role: String, identifier: String,
-              path: [Int], element el: AXUIElement,
-              windowFrame: CGRect, actionMode: String, validation: String,
-              observePath: [Int]?, latencyMs: Int) {
-    var db = expLoad()
-    let now = Date().timeIntervalSince1970
-    var a = db.apps[app] ?? ExpApp(bundleId: app, appVersion: appVersion(pid),
-                                   lastUpdated: now, entries: [:])
-    // 应用升级后旧路径可信度下降：写回时同步版本号，由 status 降级处理
-    a.appVersion = appVersion(pid)
-    a.lastUpdated = now
-
-    let key = expKey(intent: intent, label: label, role: role, identifier: identifier)
-    var e = a.entries[key] ?? ExpEntry(
-        key: key, intent: intent, label: label, role: role, identifier: identifier,
-        path: path, relRect: [0, 0, 0, 0], windowSize: [0, 0],
-        actionMode: actionMode, validation: validation, observePath: observePath,
-        successCount: 0, failureCount: 0, recentLatencyMs: [],
-        lastVerifiedAt: 0, status: "candidate")
-
-    // 更新位置特征（归一化，换窗口尺寸后仍可用）
-    if let p = axPoint(el, kAXPositionAttribute), let s = axSize(el, kAXSizeAttribute),
-       windowFrame.width > 0, windowFrame.height > 0 {
-        e.relRect = [Double((p.x - windowFrame.minX) / windowFrame.width),
-                     Double((p.y - windowFrame.minY) / windowFrame.height),
-                     Double(s.width / windowFrame.width),
-                     Double(s.height / windowFrame.height)]
+private func expLegacyFiles() throws -> [URL] {
+    let files = try FileManager.default.contentsOfDirectory(at: stateDir(),
+                                                            includingPropertiesForKeys: nil)
+    return files.filter {
+        let name = $0.lastPathComponent
+        return name == "experience.json" || name.range(of: #"^experience\.json\.v[0-9]+\.bak$"#,
+                                                       options: .regularExpression) != nil
     }
-    e.windowSize = [Double(windowFrame.width), Double(windowFrame.height)]
-    e.path = path
-    e.role = role
-    e.identifier = identifier
-    e.actionMode = actionMode
-    e.validation = validation
-    if let op = observePath { e.observePath = op }
-
-    e.successCount += 1
-    e.recentLatencyMs.append(latencyMs)
-    if e.recentLatencyMs.count > 10 { e.recentLatencyMs.removeFirst(e.recentLatencyMs.count - 10) }
-    e.lastVerifiedAt = now
-
-    // 生命周期：一次成功只是候选，重复成功才升级
-    e.status = e.successCount >= 6 ? "stable" : (e.successCount >= 3 ? "verified" : "candidate")
-
-    a.entries[key] = e
-    db.apps[app] = a
-    expSave(db)
 }
 
-func expRecordFailure(app: String, intent: String, label: String, role: String, identifier: String) {
-    var db = expLoad()
-    guard var a = db.apps[app] else { return }
-    let key = expKey(intent: intent, label: label, role: role, identifier: identifier)
-    guard var e = a.entries[key] else { return }
-    e.failureCount += 1
-    // 连续失败 → 降级；完全不可信时删掉，避免错误经验持续强化自己
-    let total = e.successCount + e.failureCount
-    if e.failureCount >= 3 && Double(e.failureCount) / Double(max(1, total)) > 0.5 {
-        a.entries.removeValue(forKey: key)
-    } else {
-        e.status = e.successCount >= 3 ? "verified" : "candidate"
-        a.entries[key] = e
+private func expAppVersion(app: String, pid: pid_t) -> String? {
+    guard let running = NSRunningApplication(processIdentifier: pid), running.bundleIdentifier == app,
+          let url = running.bundleURL, let info = Bundle(url: url)?.infoDictionary else { return nil }
+    let version = info["CFBundleShortVersionString"] as? String ?? ""
+    let build = info["CFBundleVersion"] as? String ?? ""
+    // CFBundleVersion and CFBundleShortVersionString are version strings from the app bundle.
+    let versionPattern = #"^[0-9][0-9A-Za-z.\-+]{0,63}$"#
+    guard !version.isEmpty || !build.isEmpty,
+          [version, build].allSatisfy({ $0.isEmpty || $0.range(of: versionPattern,
+                                                              options: .regularExpression) != nil }) else { return nil }
+    return version.isEmpty ? build : "\(version)(\(build))"
+}
+
+struct ExpScope {
+    let app: String
+    let pid: pid_t
+    let version: String
+    let window: AXUIElement
+    let windowIndex: Int
+    let windowId: CGWindowID
+    let frame: CGRect
+
+    init?(_ session: SessionState) {
+        guard let version = expAppVersion(app: session.bundleId, pid: session.pid) else { return nil }
+        let roots = childrenForWalk(appElement(session.pid), depth: 0, skipMenuBar: true)
+        guard let index = roots.firstIndex(where: {
+            axStr($0, kAXRoleAttribute) == "AXWindow" && cgWindowId(of: $0) == session.windowId
+        }) else { return nil }
+        app = session.bundleId
+        pid = session.pid
+        self.version = version
+        window = roots[index]
+        windowIndex = index
+        windowId = session.windowId
+        frame = session.windowFrame
     }
-    a.lastUpdated = Date().timeIntervalSince1970
-    db.apps[app] = a
-    expSave(db)
 }
 
-/// 记录一次观测结果。
-///
-/// 为什么不「一次超时就摘掉」：幂等操作（重复点「全部清除」）本来就不会让界面变化，
-/// 拿它当「盯错元素」的证据，会把好经验误杀 —— 实测就是这样把所有事件驱动验证废掉的。
-/// 规则：成功即清零；连续 3 次失败才认定盯错，摘掉 observePath 退回指纹。
-func expNoteObserve(app: String, intent: String, label: String, role: String,
-                    identifier: String, success: Bool) {
-    var db = expLoad()
-    guard var a = db.apps[app] else { return }
-    let key = expKey(intent: intent, label: label, role: role, identifier: identifier)
-    guard var e = a.entries[key] else { return }
-    if success {
-        if (e.observeFail ?? 0) != 0 { e.observeFail = 0; a.entries[key] = e; db.apps[app] = a; expSave(db) }
-        return
+struct ExpTarget {
+    let element: AXUIElement
+    let point: CGPoint
+    let path: [Int]               // Window-relative path.
+    let structure: [ExpNode]      // Window and the target's ancestor chain, including the target.
+}
+
+// Inspect what is present now. The identifier comes from this invocation and is never saved.
+func expTarget(in scope: ExpScope, path: [Int], identifier: String) -> ExpTarget? {
+    guard !path.isEmpty, !identifier.isEmpty else { return nil }
+    var element = scope.window
+    var structure: [ExpNode] = []
+    for index in path {
+        let children = axChildren(element)
+        guard children.indices.contains(index) else { return nil }
+        let role = axStr(element, kAXRoleAttribute) ?? ""
+        structure.append(ExpNode(role: expContainerRoles.contains(role) ? role : "other",
+                                 childCount: children.count))
+        element = children[index]
     }
-    let n = (e.observeFail ?? 0) + 1
-    e.observeFail = n
-    if n >= 3, e.observePath != nil {
-        e.observePath = nil
-        e.validation = "fingerprint"
-    }
-    a.entries[key] = e
-    db.apps[app] = a
-    expSave(db)
+    let role = axStr(element, kAXRoleAttribute) ?? ""
+    guard expPressRoles.contains(role), axStr(element, kAXIdentifierAttribute) == identifier,
+          (axAttr(element, kAXEnabledAttribute) as? Bool) != false,
+          axActions(element).contains(kAXPressAction),
+          let position = axPoint(element, kAXPositionAttribute),
+          let size = axSize(element, kAXSizeAttribute), size.width >= 1, size.height >= 1 else { return nil }
+    let point = CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
+    guard scope.frame.contains(point) else { return nil }
+    structure.append(ExpNode(role: role, childCount: axChildren(element).count))
+    return ExpTarget(element: element, point: point, path: path, structure: structure)
 }
 
-// MARK: 统计
-
-struct ExpStats {
-    var entries = 0
-    var stable = 0
-    var verified = 0
-    var candidate = 0
-    var medianLatency = 0
-}
-
-func expStats(app: String? = nil) -> ExpStats {
-    let db = expLoad()
-    var st = ExpStats()
-    var lat: [Int] = []
-    let apps = app.map { [$0] } ?? Array(db.apps.keys)
-    for k in apps {
-        guard let a = db.apps[k] else { continue }
-        for e in a.entries.values {
-            st.entries += 1
-            switch e.status {
-            case "stable": st.stable += 1
-            case "verified": st.verified += 1
-            default: st.candidate += 1
-            }
-            lat.append(e.medianLatencyMs)
+func expLookup(in scope: ExpScope, identifier: String) -> (target: ExpTarget?, status: String) {
+    guard let app = expLoad().apps[scope.app] else { return (nil, "cold") }
+    guard app.appVersion == scope.version else { return (nil, "miss") }
+    for entry in app.entries.values.sorted(by: { $0.confidence > $1.confidence }) {
+        if let target = expTarget(in: scope, path: entry.path, identifier: identifier),
+           target.structure == entry.structure {
+            return (target, "hit(\(entry.status))")
         }
     }
-    if !lat.isEmpty {
-        let s = lat.sorted(); st.medianLatency = s[s.count / 2]
-    }
-    return st
+    return (nil, "miss")
 }
 
-// MARK: 命令
+// The dispatcher also reports weaker successes, including changes anywhere in the tree and
+// expected values found elsewhere. A reusable target requires a direct read of the same state.
+func expVerifiedResult(_ outcome: ActionOutcome, expectation: StateExpectation?) -> VerifyResult? {
+    guard outcome.delivered, let expectation, let value = expectation.value, !value.isEmpty,
+          ["equals", "strict", "contains", "not_equals"].contains(expectation.match),
+          let report = outcome.verifyReport, let before = report.precondition, before.found,
+          let after = report.actualState, after.found,
+          before.path == after.path, before.role == after.role,
+          before.identifier == after.identifier else { return nil }
+    switch report.verificationMethod {
+    case "ax_state_matches_expected" where report.result == .success && report.clickConsumed == "proven":
+        return .success
+    case "ax_state_mismatch" where report.result == .failure:
+        return .failure
+    default:
+        return nil
+    }
+}
+
+func expRecord(in scope: ExpScope, target: ExpTarget, reused: Bool,
+               outcome: ActionOutcome, expectation: StateExpectation?) {
+    guard let result = expVerifiedResult(outcome, expectation: expectation),
+          result == .success || reused,
+          let path = outcome.verifyReport?.actualState?.path, path.count > 1,
+          path.first == scope.windowIndex,
+          let liveWindow = elementAt(pid: scope.pid, path: [scope.windowIndex]),
+          CFEqual(liveWindow, scope.window), cgWindowId(of: liveWindow) == scope.windowId,
+          expAppVersion(app: scope.app, pid: scope.pid) == scope.version else { return }
+
+    try? expWithLock {
+        var db = expLoad()
+        var app = db.apps[scope.app] ?? ExpApp(appVersion: scope.version)
+        if app.appVersion != scope.version { app = ExpApp(appVersion: scope.version) }
+        let key = target.path.map(String.init).joined(separator: "/")
+        let existing = app.entries[key].flatMap { $0.structure == target.structure ? $0 : nil }
+        if result == .success {
+            var entry = existing ?? ExpEntry(path: target.path, structure: target.structure)
+            entry.successCount += 1
+            entry.recentLatencyMs = Array((entry.recentLatencyMs + [Int(outcome.timing.total)]).suffix(10))
+            entry.lastVerifiedAt = Date().timeIntervalSince1970
+            app.entries[key] = entry
+        } else if var entry = existing {
+            entry.failureCount += 1
+            app.entries[key] = entry.failureCount >= 3 && entry.failureCount > entry.successCount ? nil : entry
+        } else { return }
+        db.apps[scope.app] = app.entries.isEmpty ? nil : app
+        try expSave(db)
+    }
+}
 
 func cmdExperience(_ args: Args) {
     gJSONMode = args.flag("json")
     gPretty = args.flag("pretty")
     let sub = args.positional.first ?? "list"
+    let app = args.str("app")
 
     switch sub {
     case "list", "show":
         let db = expLoad()
-        let target = args.str("app")
+        let legacyPresent = ((try? expLegacyFiles()) ?? []).isEmpty == false
         if gJSONMode {
-            if let t = target, let a = db.apps[t] {
-                emit(["ok": true, "schemaVersion": db.schemaVersion, "app": t,
-                      "appVersion": a.appVersion, "entries": a.entries.values.map(expDict)])
+            if let app {
+                let record = db.apps[app]
+                emit(["ok": true, "schemaVersion": db.schemaVersion, "legacyPresent": legacyPresent,
+                      "app": app, "appVersion": record?.appVersion ?? "",
+                      "entries": record?.entries.values.sorted { $0.path.lexicographicallyPrecedes($1.path) }
+                          .map(expDict) ?? []])
             } else {
-                emit(["ok": true, "schemaVersion": db.schemaVersion,
+                emit(["ok": true, "schemaVersion": db.schemaVersion, "legacyPresent": legacyPresent,
                       "apps": db.apps.mapValues { ["appVersion": $0.appVersion, "count": $0.entries.count] }])
             }
-            exit(0)
-        }
-        print("经验库 schema v\(db.schemaVersion)  \(expPath().path)")
-        if db.apps.isEmpty { print("  （空）"); exit(0) }
-        for (bid, a) in db.apps.sorted(by: { $0.key < $1.key }) where target == nil || target == bid {
-            print("\n\(bid)  v\(a.appVersion.isEmpty ? "?" : a.appVersion)  \(a.entries.count) 条")
-            for e in a.entries.values.sorted(by: { $0.successCount > $1.successCount }) {
-                print(String(format: "  [%-9@] %-14@ path=%@  %d 成功/%d 失败  中位 %dms  可信 %.2f",
-                             e.status as NSString, e.label as NSString,
-                             e.path.map(String.init).joined(separator: "/") as NSString,
-                             e.successCount, e.failureCount, e.medianLatencyMs, e.confidence))
+        } else {
+            print("经验库 schema v\(db.schemaVersion)  \(expPath().path)")
+            if legacyPresent { print("  旧版文件保留。使用 experience clear --legacy 清理旧版经验。") }
+            let apps = db.apps.filter { app == nil || $0.key == app }
+            if apps.isEmpty { print("  （空）") }
+            for (bundle, record) in apps.sorted(by: { $0.key < $1.key }) {
+                print("\n\(bundle)  v\(record.appVersion)  \(record.entries.count) 条")
+                for entry in record.entries.values.sorted(by: { $0.path.lexicographicallyPrecedes($1.path) }) {
+                    let path = entry.path.map(String.init).joined(separator: "/")
+                    print("  [\(entry.status)] \(entry.structure.last?.role ?? "") path=\(path)  "
+                          + "\(entry.successCount) 成功/\(entry.failureCount) 失败  中位 \(entry.medianLatencyMs)ms")
+                }
             }
         }
-        exit(0)
 
     case "clear":
-        if args.flag("all") || args.str("app") == nil {
-            try? FileManager.default.removeItem(at: expPath())
-            emitText("✅ 已清空整个经验库")
-        } else if let app = args.str("app") {
-            var db = expLoad()
-            db.apps.removeValue(forKey: app)
-            expSave(db)
-            emitText("✅ 已清空 \(app) 的经验")
+        let legacy = args.flag("legacy")
+        let all = args.flag("all")
+        guard !(legacy && (all || app != nil)), !(all && app != nil) else {
+            emitError(CUError.badRequest, "请选择 --app、--all 或 --legacy 中的一项")
         }
-        exit(0)
+        do {
+            if legacy {
+                for url in try expLegacyFiles() { try FileManager.default.removeItem(at: url) }
+            } else {
+                try expClear(app: app)
+            }
+        } catch {
+            fail("无法清理经验库：\(error.localizedDescription)")
+        }
+        if gJSONMode { emit(["ok": true, "cleared": legacy ? "legacy" : app ?? "all"]) }
+        else { emitText("✅ 已清空\(legacy ? "旧版" : app.map { " \($0) 的" } ?? "当前")经验库") }
 
     case "stats":
-        let st = expStats(app: args.str("app"))
-        let out: [String: Any] = ["ok": true, "entries": st.entries, "stable": st.stable,
-                                  "verified": st.verified, "candidate": st.candidate,
-                                  "medianLatencyMs": st.medianLatency]
-        if gJSONMode { emit(out) }
-        else { emitText("经验 \(st.entries) 条（stable \(st.stable) / verified \(st.verified) / candidate \(st.candidate)）  中位延迟 \(st.medianLatency)ms") }
-        exit(0)
+        let db = expLoad()
+        let entries = db.apps.filter { app == nil || $0.key == app }.values.flatMap { $0.entries.values }
+        let counts = Dictionary(grouping: entries, by: \.status).mapValues(\.count)
+        let latencies = entries.map(\.medianLatencyMs).sorted()
+        let median = latencies.isEmpty ? 0 : latencies[latencies.count / 2]
+        if gJSONMode {
+            emit(["ok": true, "entries": entries.count, "stable": counts["stable", default: 0],
+                  "verified": counts["verified", default: 0], "candidate": counts["candidate", default: 0],
+                  "medianLatencyMs": median])
+        } else {
+            emitText("经验 \(entries.count) 条（stable \(counts["stable", default: 0]) / "
+                     + "verified \(counts["verified", default: 0]) / candidate \(counts["candidate", default: 0])）  中位延迟 \(median)ms")
+        }
 
     default:
         emitText("""
         wbcu experience <list|stats|clear>
 
           wbcu experience list [--app com.apple.calculator]
-          wbcu experience stats
-          wbcu experience clear [--app X | --all]
+          wbcu experience stats [--app com.apple.calculator]
+          wbcu experience clear [--app X | --all | --legacy]
         """)
-        exit(0)
     }
+    exit(0)
 }
 
-func expDict(_ e: ExpEntry) -> [String: Any] {
-    var d: [String: Any] = [
-        "label": e.label, "role": e.role, "identifier": e.identifier,
-        "path": e.path, "actionMode": e.actionMode, "validation": e.validation,
-        "success": e.successCount, "failure": e.failureCount,
-        "status": e.status, "confidence": (e.confidence * 100).rounded() / 100,
-        "medianLatencyMs": e.medianLatencyMs
-    ]
-    if let op = e.observePath { d["observePath"] = op }
-    return d
+private func expDict(_ entry: ExpEntry) -> [String: Any] {
+    ["role": entry.structure.last?.role ?? "", "path": entry.path,
+     "success": entry.successCount, "failure": entry.failureCount, "status": entry.status,
+     "confidence": (entry.confidence * 100).rounded() / 100, "medianLatencyMs": entry.medianLatencyMs]
 }

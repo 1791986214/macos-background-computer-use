@@ -37,6 +37,7 @@ public sealed class CaptureResult
     public long FrameId { get; set; }
     /// <summary>帧产生时刻（本地时间，ISO 8601）。</summary>
     public string? FrameTimestamp { get; set; }
+    public Dictionary<string, object>? FrameClock { get; set; }
     /// <summary>取用时该帧已存在多久（毫秒）。越小越新鲜。</summary>
     public long FrameAgeMs { get; set; }
     /// <summary>捕获会话代号：每次重建会话 +1，用于区分「同一个流」还是「换了新流」。</summary>

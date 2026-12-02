@@ -2,8 +2,10 @@ using System.Collections.Concurrent;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using Wbcu.Contract;
 using Wbcu.Windows.Discovery;
+using Wbcu.Windows.Session;
 using Wbcu.Windows.Win32;
 
 namespace Wbcu.Windows.Ghost;
@@ -37,25 +39,41 @@ public sealed class GhostDaemon
 
     private readonly string _pipeName;
     private readonly string _sessionId;
-    private IntPtr _targetHwnd;
+    private readonly IntPtr _targetHwnd;
+    private readonly int _targetPid;
 
     private readonly ConcurrentQueue<string> _ops = new();
     private readonly GhostState _state = new();
 
     private LayeredOverlay? _overlay;
 
-    private GhostDaemon(string pipeName, string hwndHex, string sessionId)
+    private GhostDaemon(string pipeName, IntPtr hwnd, int targetPid, string sessionId)
     {
         _pipeName = pipeName;
         _sessionId = sessionId;
-        WindowEnumerator.TryParseHwnd(hwndHex, out var h);
-        _targetHwnd = h;
+        _targetHwnd = hwnd;
+        _targetPid = targetPid;
     }
 
     public static int Run(string pipeName, string hwndHex, string sessionId)
     {
-        var daemon = new GhostDaemon(pipeName, hwndHex, sessionId);
-        return daemon.Loop();
+        if (!Paths.IsSessionId(sessionId) || pipeName != GhostClient.PipeName(sessionId)) return 2;
+        using var lifetime = new Mutex(false, GhostClient.DaemonMutexName(pipeName));
+        var target = SessionStore.WithLock(sessionId, () =>
+        {
+            var rec = SessionStore.Load(sessionId);
+            return rec is { Ghost: true } && rec.GhostPipe == pipeName && rec.WindowHandle == hwndHex
+                && WindowEnumerator.TryParseHwnd(hwndHex, out var hwnd)
+                && Native.GetWindowThreadProcessId(hwnd, out var pid) != 0 && pid == rec.Pid
+                && GhostClient.TryAcquire(lifetime, 0)
+                ? (Hwnd: hwnd, Pid: rec.Pid)
+                : default;
+        }, busy: (Hwnd: IntPtr.Zero, Pid: 0));
+        if (target.Hwnd == IntPtr.Zero) return 3;
+
+        var daemon = new GhostDaemon(pipeName, target.Hwnd, target.Pid, sessionId);
+        try { return daemon.Loop(); }
+        finally { lifetime.ReleaseMutex(); }
     }
 
     private int Loop()
@@ -72,11 +90,8 @@ public sealed class GhostDaemon
         }
         _overlay.GhostTick = OnTick;
 
-        WritePidFile();
-
-        // 管道服务线程：只负责收行 → 入队 → 唤醒 UI 线程
-        var pipeThread = new Thread(PipeLoop) { IsBackground = true, Name = "wbcu-ghost-pipe" };
-        pipeThread.Start();
+        // 管道服务只负责收行、验证会话身份并唤醒 UI 线程。
+        _ = Task.Run(PipeLoop);
 
         Native.SetTimer(_overlay.Hwnd, (UIntPtr)TimerId, (uint)TickMs, IntPtr.Zero);
         Render(); // 先把光标画出来（默认在窗口左上角附近）
@@ -88,7 +103,6 @@ public sealed class GhostDaemon
             if (msg.message == WM_APP_QUIT) break;
         }
 
-        try { File.Delete(GhostClient.PidFile(_pipeName)); } catch { }
         _overlay.Dispose();
         return 0;
     }
@@ -107,42 +121,52 @@ public sealed class GhostDaemon
         return 1.0;
     }
 
-    private void WritePidFile()
-    {
-        try
-        {
-            File.WriteAllText(GhostClient.PidFile(_pipeName), Environment.ProcessId.ToString());
-        }
-        catch { }
-    }
-
-    private void PipeLoop()
+    private async Task PipeLoop()
     {
         while (true)
         {
             try
             {
                 using var server = new NamedPipeServerStream(_pipeName, PipeDirection.InOut, 1,
-                    PipeTransmissionMode.Byte, PipeOptions.None);
-                server.WaitForConnection();
+                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                await server.WaitForConnectionAsync().ConfigureAwait(false);
 
                 using var reader = new StreamReader(server, new UTF8Encoding(false), false, 4096, leaveOpen: true);
-                using var writer = new StreamWriter(server, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true };
 
                 while (server.IsConnected)
                 {
-                    var line = reader.ReadLine();
+                    using var timeout = new CancellationTokenSource(900);
+                    var line = await reader.ReadLineAsync(timeout.Token).ConfigureAwait(false);
                     if (line == null) break;
+                    using var doc = JsonDocument.Parse(line);
+                    var root = doc.RootElement;
+                    var op = root.GetProperty("op").GetString();
+                    if (op == "status")
+                    {
+                        await GhostClient.WriteLineAsync(server,
+                            new { ok = true, sessionId = _sessionId, pid = Environment.ProcessId }, timeout.Token)
+                            .ConfigureAwait(false);
+                        continue;
+                    }
+
+                    var authorized = root.TryGetProperty("sessionId", out var owner) && owner.GetString() == _sessionId;
+                    var queued = authorized && op is "move" or "click" or "hide" or "stop";
+                    await GhostClient.WriteLineAsync(server, new { ok = queued, queued }, timeout.Token)
+                        .ConfigureAwait(false);
+                    if (!queued) continue;
                     _ops.Enqueue(line);
                     if (_overlay != null) Native.PostMessageW(_overlay.Hwnd, WM_APP_OP, IntPtr.Zero, IntPtr.Zero);
-
-                    // 立即回执：说明"已收到"，不代表"已画完"
-                    writer.WriteLine("{\"ok\":true,\"queued\":true}");
+                    break;
                 }
             }
+            catch (IOException) { }
+            catch (OperationCanceledException) { }
+            catch (JsonException) { }
+            catch (InvalidOperationException) { }
+            catch (KeyNotFoundException) { }
             catch
             {
-                Thread.Sleep(120);
+                await Task.Delay(120).ConfigureAwait(false);
             }
         }
     }
@@ -185,21 +209,11 @@ public sealed class GhostDaemon
                     _overlay?.Hide();
                     break;
 
-                case "bind":
-                    if (root.TryGetProperty("hwnd", out var h) && h.GetString() is { } hex)
-                    {
-                        WindowEnumerator.TryParseHwnd(hex, out var nh);
-                        _targetHwnd = nh;
-                    }
-                    break;
-
                 case "stop":
                     if (_overlay != null) Native.PostMessageW(_overlay.Hwnd, WM_APP_QUIT, IntPtr.Zero, IntPtr.Zero);
                     Native.PostQuitMessage(0);
                     break;
 
-                case "status":
-                    break;
             }
         }
         catch
@@ -213,6 +227,12 @@ public sealed class GhostDaemon
 
     private void OnTick()
     {
+        if (!TargetExists())
+        {
+            _overlay?.Hide();
+            Native.PostQuitMessage(0);
+            return;
+        }
         SyncDpi();
         DrainOps();
 
@@ -247,8 +267,6 @@ public sealed class GhostDaemon
     /// </summary>
     private void SyncDpi()
     {
-        if (_targetHwnd == IntPtr.Zero || !Native.IsWindow(_targetHwnd)) return;
-
         var s = ScaleOf(_targetHwnd);
         if (Math.Abs(s - _state.Scale) < 0.001) return;
 
@@ -259,7 +277,7 @@ public sealed class GhostDaemon
 
     private void Render(long clickStart = 0)
     {
-        if (_overlay == null) return;
+        if (_overlay == null || !TargetExists()) return;
 
         var size = _state.SizePx;
 
@@ -301,6 +319,9 @@ public sealed class GhostDaemon
         _overlay.SetPixels(cursor, size, size);
         _overlay.Present(sx - hotX, sy - hotY, size, size, (byte)Math.Clamp(_state.Alpha, 0, 255));
     }
+
+    private bool TargetExists() =>
+        Native.GetWindowThreadProcessId(_targetHwnd, out var pid) != 0 && pid == _targetPid;
 
     private static byte[] Composite(byte[] bottom, byte[] top, int size)
     {

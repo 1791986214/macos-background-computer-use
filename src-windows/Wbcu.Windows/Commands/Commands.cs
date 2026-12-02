@@ -218,15 +218,22 @@ public static class Commands
         }
 
         var (app, win) = found.Value;
+        if (ctx.Args.Str("hwnd") is { } selected) {
+            var exact = WindowEnumerator.Get(selected);
+            if (exact == null || exact.Pid != win.Pid)
+                return ctx.Fail(new CliError(ErrorCodes.BadArgs, "指定的 HWND 不属于该应用"));
+            win = exact;
+        }
 
         // 默认复用同窗口的活会话，避免每次 attach 都新建（--new 可强制）
         if (!ctx.Args.Flag("new"))
         {
             var existing = SessionStore.List().FirstOrDefault(r =>
-                r.Pid == win.Pid && r.WindowHandle == win.HwndHex);
+                r.Pid == win.Pid && r.WindowHandle == win.HwndHex
+                && (!ctx.Args.Flag("no-ghost") || !r.Ghost));
             if (existing != null && WindowEnumerator.TryParseHwnd(existing.WindowHandle, out _))
             {
-                var ghostAlive = existing.Ghost && GhostClient.IsAlive(existing.GhostPipe);
+                var ghostAlive = existing.Ghost && GhostClient.IsAlive(existing.GhostPipe, existing.Id);
                 var reuse = ResultEnvelope.Success(Actions.Attach);
                 reuse.Method = "reuse";
                 reuse.ElapsedMs = sw.Elapsed.TotalMilliseconds;
@@ -244,9 +251,10 @@ public static class Commands
         if (ghost && GhostClient.Start(rec.GhostPipe, win.HwndHex, rec.Id) is int ghostPid)
         {
             Thread.Sleep(220);
-            var alive = GhostClient.IsAlive(rec.GhostPipe);
-            rec.Notes.Add(alive ? $"ghost 已启动 pid={ghostPid}" : "ghost 启动后无响应（不影响操作，仅无视觉反馈）");
-            SessionStore.Save(rec);
+            var alive = GhostClient.IsAlive(rec.GhostPipe, rec.Id);
+            var note = alive ? $"ghost 已启动 pid={ghostPid}" : "ghost 启动后无响应（不影响操作，仅无视觉反馈）";
+            rec.Notes.Add(note);
+            SessionStore.AddNote(rec.Id, note);
         }
 
         var env = ResultEnvelope.Success(Actions.Attach);
@@ -311,6 +319,17 @@ public static class Commands
                 return ExitCodes.Ok;
             }
 
+            case "rebind":
+            {
+                var id = ctx.Args.Str("id");
+                var hwnd = ctx.Args.Str("hwnd");
+                if (id == null || hwnd == null)
+                    return ctx.Fail(new CliError(ErrorCodes.BadArgs, "需要 --id 和明确的 --hwnd"));
+                var rebound = SessionStore.Rebind(id, hwnd);
+                ctx.EmitObject(new { ok = true, previousId = id, session = rebound.ToJsonSafe() });
+                return ExitCodes.Ok;
+            }
+
             case "state":
             {
                 var id = ctx.Args.Str("id");
@@ -320,6 +339,7 @@ public static class Commands
                     return ctx.Fail(new CliError(ErrorCodes.NoSession, $"会话不存在：{id}", ExitCodes.TargetNotFound));
                 }
                 var win = WindowEnumerator.TryParseHwnd(rec.WindowHandle, out var h) ? WindowEnumerator.Get(h) : null;
+                if (win?.Pid != rec.Pid) win = null;
                 if (ctx.Json)
                 {
                     ctx.EmitObject(new
@@ -327,7 +347,7 @@ public static class Commands
                         ok = win != null,
                         session = rec.ToJsonSafe(),
                         window = win?.ToJson(),
-                        ghostAlive = rec.Ghost && GhostClient.IsAlive(rec.GhostPipe),
+                        ghostAlive = rec.Ghost && GhostClient.IsAlive(rec.GhostPipe, rec.Id),
                     });
                 }
                 else
@@ -336,7 +356,7 @@ public static class Commands
                     ctx.Text($"  窗口: {rec.WindowHandle} \"{rec.Title}\" {rec.WindowState}");
                     ctx.Text($"  几何: {string.Join(",", rec.Frame)} dpi={rec.Dpi} scale={rec.Scale}");
                     ctx.Text($"  使用: {rec.Uses} 次，最近 {rec.LastUsedAt}");
-                    ctx.Text($"  存活: {(win != null ? "是" : "否（会话已失效）")}  幽灵光标: {(rec.Ghost ? (GhostClient.IsAlive(rec.GhostPipe) ? "运行中" : "未运行") : "未启用")}");
+                    ctx.Text($"  存活: {(win != null ? "是" : "否（会话已失效）")}  幽灵光标: {(rec.Ghost ? (GhostClient.IsAlive(rec.GhostPipe, rec.Id) ? "运行中" : "未确认运行") : "未启用")}");
                 }
                 return win != null ? ExitCodes.Ok : ExitCodes.TargetNotFound;
             }
@@ -345,15 +365,11 @@ public static class Commands
             {
                 if (ctx.Args.Flag("all"))
                 {
-                    var n = 0;
-                    foreach (var r in SessionStore.List())
-                    {
-                        if (r.Ghost) GhostClient.Stop(r.GhostPipe);
-                        n++;
-                    }
-                    SessionStore.EndAll();
-                    ctx.EmitObject(new { ok = true, ended = n });
-                    return ExitCodes.Ok;
+                    var outcomes = SessionStore.Ids().ToArray()
+                        .Select(id => new { id, result = SessionStore.End(id) }).ToArray();
+                    var failures = outcomes.Where(o => !o.result.Ended).ToArray();
+                    ctx.EmitObject(new { ok = failures.Length == 0, ended = outcomes.Length - failures.Length, failures });
+                    return failures.Length == 0 ? ExitCodes.Ok : ExitCodes.Internal;
                 }
 
                 var id = ctx.Args.Str("id");
@@ -366,10 +382,17 @@ public static class Commands
                 {
                     return ctx.Fail(new CliError(ErrorCodes.NoSession, $"会话不存在：{id}", ExitCodes.TargetNotFound));
                 }
-                var ghost = rec.Ghost ? GhostClient.Stop(rec.GhostPipe) : (true, "未启用");
-                var ended = SessionStore.End(rec.Id);
-                ctx.EmitObject(new { ok = ended, endedSession = rec.Id, ghostStopped = ghost.Item1, ghostDetail = ghost.Item2 });
-                return ended ? ExitCodes.Ok : ExitCodes.Internal;
+                var result = SessionStore.End(rec.Id);
+                ctx.EmitObject(new
+                {
+                    ok = result.Ended,
+                    endedSession = result.Ended ? rec.Id : null,
+                    sessionId = rec.Id,
+                    ghostStopped = result.GhostStopped,
+                    ghostDetail = result.GhostDetail,
+                    error = result.Error,
+                });
+                return result.Ended ? ExitCodes.Ok : ExitCodes.Internal;
             }
 
             case "gc":
@@ -407,11 +430,13 @@ public static class Commands
         //    与帧池重建。连不上就静默回落本地，绝不阻塞。
         // v0.6.6：Worker 恢复为默认执行后端。
         // 两个挂死成因已修：客户端读操作带超时（不再永久阻塞）、服务端多监听实例（不再单点堵死）。
-        if (!ctx.Args.Flag("no-worker"))
+        if (!ctx.Args.Flag("no-worker") && !ctx.Args.Flag("printwindow"))
         {
             if (WorkerClient.Ensure(120))
             {
-                var wr = WorkerClient.Capture(win.Hwnd, outPath, timeoutMs: 250);
+                var wr = WorkerClient.Capture(win.Hwnd, outPath, timeoutMs: 250, expectedPid: win.Pid);
+                if (wr?.FailureCode is "worker_request_failed" or "worker_target_busy" or "worker_output_failed" or "target_mismatch")
+                    return ctx.Fail(new CliError(wr.FailureCode, "Worker 未确认完成本次捕获；本地未重复执行"));
                 if (wr is { Ok: true })
                 {
                     var wenv = ResultEnvelope.Success(Actions.Capture);
@@ -455,6 +480,7 @@ public static class Commands
             return ExitCodes.NotDelivered;
         }
 
+        if (win.Dpi > 0) result.Dpi = win.Dpi;
         File.WriteAllBytes(outPath, result.ToPng());
 
         env.With("path", outPath)
@@ -509,6 +535,9 @@ public static class Commands
         var (rec, win) = Common.Target(ctx);
         var selector = Common.Selector(ctx.Args);
         var allowGlobal = ctx.Args.Flag("allow-global");
+        var forceUia = ctx.Args.Str("mode") == "uia";
+        if (forceUia && (allowGlobal || selector == null || selector.Kind == SelectorKind.Auto))
+            return ctx.Fail(new CliError(ErrorCodes.BadArgs, "--mode uia 需要明确元素选择器且不能授权全局输入"));
         var doVerify = !ctx.Args.Flag("no-verify");
         var exp = Common.Expectation(ctx.Args);
         var stateSel = Common.StateSelector(ctx.Args);
@@ -522,12 +551,30 @@ public static class Commands
             before = StateProbe.Take(win.Hwnd, stateSel);
         }
 
+        var learned = before == null || ctx.Args.Flag("no-experience") ? null
+            : ExperienceStore.Prepare(win, before.Snapshot, selector, stateSel, exp);
+        ActionOutcome? native = null;
+        var nativeCacheUsed = false;
+        if (!forceUia && !allowGlobal && selector != null)
+        {
+            var canVerify = ExperienceStore.CanVerifyNativeButton(before?.Snapshot, stateSel, exp);
+            if (learned is { HasHistory: true })
+            {
+                native = TargetedInput.TryBackgroundButton(win.Hwnd, win.Pid, selector, canVerify, learned.Structure.Path);
+                nativeCacheUsed = native is { Method: TargetedInput.MethodWin32Button, Delivered: true };
+            }
+            native ??= TargetedInput.TryBackgroundButton(win.Hwnd, win.Pid, selector, canVerify);
+        }
+        var cached = native == null && learned != null && !forceUia ? ExperienceStore.TryDispatch(learned, win) : null;
         ActionOutcome outcome;
         int gx, gy;
 
         if (selector != null && selector.Kind != SelectorKind.Auto)
         {
-            outcome = TargetedInput.ClickElement(win.Hwnd, selector, allowGlobal);
+            outcome = native ?? (cached is { Attempted: true }
+                ? new ActionOutcome { Ok = cached.Delivered, Delivered = cached.Delivered, Method = cached.Method,
+                    DispatchMs = cached.DispatchMs, FailureReason = cached.Delivered ? "" : "UIA 投递未确认，无重复执行" }
+                : TargetedInput.ClickElement(win.Hwnd, selector, allowGlobal, forceUia));
             var snap = UiaResolver.Walk(win.Hwnd, maxDepth: 16, maxNodes: 2000, includePatterns: false);
             var node = UiaResolver.Locate(snap, selector);
             gx = node is { Rect.Length: 4 } ? (int)Math.Round(node.Rect[0] + node.Rect[2] / 2) : win.Frame.Left + 20;
@@ -581,9 +628,11 @@ public static class Commands
 
         // ---- 验证 ----
         VerifyReport report;
+        Probe? afterProbe = null;
         if (doVerify && before != null)
         {
             var (after, changed) = StateProbe.WaitFor(win.Hwnd, stateSel, exp, before);
+            afterProbe = after;
             report = StateProbe.Evaluate(win.Hwnd, exp, before, after, changed,
                                          outcome.Delivered, outcome.FailureReason,
                                          selector?.Describe() ?? $"({gx},{gy})",
@@ -598,13 +647,40 @@ public static class Commands
                 "click via " + outcome.Method);
         }
 
+        if (!outcome.Delivered && report.Result.IsOk()) {
+            report.Result = VerifyCategory.Inconclusive;
+            report.ClickConsumed = "unproven";
+        }
+        var nativeVerified = outcome.Method != TargetedInput.MethodWin32Button || (outcome.Delivered &&
+            afterProbe != null && ExperienceStore.IsVerifiedNativeTransition(win, afterProbe.Snapshot, stateSel, report, exp));
+        if (!nativeVerified && report.Result.IsOk())
+        {
+            report.Result = VerifyCategory.Inconclusive;
+            report.ClickConsumed = Consumed.Unproven;
+            report.Note = "未确认同一唯一状态元素的明确变化";
+        }
+
+        var frontPreserved = safety.FrontAppPreserved();
+        var cursorPreserved = safety.CursorPreserved();
+        var recorded = frontPreserved && cursorPreserved && afterProbe != null && ExperienceStore.RecordVerified(learned, win, afterProbe.Snapshot,
+            report, outcome.Delivered, outcome.Method, sw.Elapsed.TotalMilliseconds);
         var env = ResultEnvelope.Success(Actions.Click);
+        env.With("experience", recorded ? ((cached is { Attempted: true, Delivered: true } || nativeCacheUsed) ? "hit" : "learned") : "none");
         env.ElapsedMs = sw.Elapsed.TotalMilliseconds;
         env.Method = outcome.Method;
         env.ApplyVerification(report, outcome.Delivered);
 
-        env.FrontAppPreserved = safety.FrontAppPreserved();
-        env.PhysicalCursorPreserved = safety.CursorPreserved();
+        env.FrontAppPreserved = frontPreserved;
+        env.PhysicalCursorPreserved = cursorPreserved;
+        if (!nativeVerified || outcome.Method == "requires_verification" || (!allowGlobal && (!frontPreserved || !cursorPreserved)))
+        {
+            env.Ok = false;
+            env.ErrorCode = outcome.Method == "requires_verification" ? "requires_verification"
+                : !frontPreserved ? "foreground_changed" : !cursorPreserved ? "pointer_changed" : ErrorCodes.DeliverFailed;
+            env.FailureReason = !allowGlobal && (!frontPreserved || !cursorPreserved)
+                ? "点击期间确认前台或物理指针发生变化"
+                : string.IsNullOrEmpty(outcome.FailureReason) ? report.Note : outcome.FailureReason;
+        }
 
         env.With("session", rec?.Id)
            .With("window", new { hwnd = win.HwndHex, pid = win.Pid, title = win.Title })
@@ -770,10 +846,17 @@ public static class Commands
             return ctx.Fail(new CliError(ErrorCodes.NoSession, "该命令需要 --id <会话>", ExitCodes.TargetNotFound));
         }
 
+        if (!rec.Ghost)
+            return ctx.Fail(new CliError(ErrorCodes.BadArgs, "该会话未启用覆盖层"));
+
+        var (current, error) = SessionStore.EnableGhost(rec.Id);
+        if (current == null)
+            return ctx.Fail(new CliError(ErrorCodes.Internal, error, ExitCodes.Internal));
+        rec = current;
         EnsureGhost(rec, win);
         var x = ctx.Args.Int("x") ?? 40;
         var y = ctx.Args.Int("y") ?? 40;
-        var reply = GhostClient.Send(rec.GhostPipe, new { op = "move", x, y });
+        var reply = GhostClient.Send(rec.GhostPipe, rec.Id, "move", x: x, y: y);
         var env = ResultEnvelope.Success("cursor");
         env.Ok = reply.Ok;
         env.Method = "ghost";
@@ -809,6 +892,8 @@ public static class Commands
 
         var id = ctx.Args.Str("id");
         var rec = SessionStore.Load(id);
+        if (id != null && rec == null)
+            return ctx.Fail(new CliError(ErrorCodes.NoSession, $"会话不存在：{id}", ExitCodes.TargetNotFound));
         var pipe = rec?.GhostPipe ?? ctx.Args.Str("pipe") ?? "";
 
         switch (sub)
@@ -829,10 +914,15 @@ public static class Commands
                         return ctx.Fail(new CliError(ErrorCodes.AppNotFound, $"找不到应用：{token}", ExitCodes.TargetNotFound));
                     }
                     rec = SessionStore.Create(found.Value.Window, ghost: true);
-                    pipe = rec.GhostPipe;
                 }
 
-                if (GhostClient.IsAlive(pipe))
+                var (current, error) = SessionStore.EnableGhost(rec.Id);
+                if (current == null)
+                    return ctx.Fail(new CliError(ErrorCodes.Internal, error, ExitCodes.Internal));
+                rec = current;
+                pipe = rec.GhostPipe;
+
+                if (GhostClient.IsAlive(pipe, rec.Id))
                 {
                     ctx.EmitObject(new { ok = true, alreadyRunning = true, pipe });
                     return ExitCodes.Ok;
@@ -840,7 +930,7 @@ public static class Commands
 
                 var pid = GhostClient.Start(pipe, rec.WindowHandle, rec.Id);
                 Thread.Sleep(220);
-                var alive = GhostClient.IsAlive(pipe);
+                var alive = GhostClient.IsAlive(pipe, rec.Id);
                 ctx.EmitObject(new { ok = alive, pid, pipe, alive });
                 return alive ? ExitCodes.Ok : ExitCodes.Internal;
             }
@@ -849,35 +939,35 @@ public static class Commands
             {
                 var x = ctx.Args.Int("x") ?? 40;
                 var y = ctx.Args.Int("y") ?? 40;
-                var reply = GhostClient.Send(pipe, new { op = "move", x, y });
+                var reply = GhostClient.Send(pipe, rec?.Id, "move", x: x, y: y);
                 ctx.EmitObject(new { ok = reply.Ok, x, y, error = reply.Error });
                 return reply.Ok ? ExitCodes.Ok : ExitCodes.Internal;
             }
 
             case "click":
             {
-                var reply = GhostClient.Send(pipe, new { op = "click" });
+                var reply = GhostClient.Send(pipe, rec?.Id, "click");
                 ctx.EmitObject(new { ok = reply.Ok, error = reply.Error });
                 return reply.Ok ? ExitCodes.Ok : ExitCodes.Internal;
             }
 
             case "hide":
             {
-                var reply = GhostClient.Send(pipe, new { op = "hide" });
+                var reply = GhostClient.Send(pipe, rec?.Id, "hide");
                 ctx.EmitObject(new { ok = reply.Ok, error = reply.Error });
                 return reply.Ok ? ExitCodes.Ok : ExitCodes.Internal;
             }
 
             case "stop":
             {
-                var (stopped, detail) = GhostClient.Stop(pipe);
+                var (stopped, detail) = GhostClient.Stop(pipe, rec?.Id);
                 ctx.EmitObject(new { ok = stopped, stopped, detail, pipe });
                 return stopped ? ExitCodes.Ok : ExitCodes.Internal;
             }
 
             case "status":
             {
-                var status = GhostClient.Status(pipe);
+                var status = GhostClient.Status(pipe, rec?.Id);
                 ctx.EmitObject(status);
                 return status.TryGetValue("alive", out var aliveObj) && aliveObj is true
                     ? ExitCodes.Ok : ExitCodes.Internal;
@@ -912,17 +1002,7 @@ public static class Commands
                 {
                     return ctx.Fail(new CliError(ErrorCodes.Internal, "拿不到自身可执行路径"));
                 }
-                var p = DetachedProcess.Start(new ProcessStartInfo
-                {
-                    FileName = exe,
-                    Arguments = "trace __daemon",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    RedirectStandardInput = true,
-                });
+                var p = DetachedProcess.Start("trace", "__daemon");
                 Thread.Sleep(200);
                 var pid = ActivationTrace.DaemonPid();
                 ctx.EmitObject(new { ok = pid != null, pid, started = p });
@@ -964,8 +1044,7 @@ public static class Commands
                 {
                     foreach (var e in list)
                     {
-                        ctx.Text($"{e.AppName,-22} uses={e.Uses} ok={e.Successes} fail={e.Failures} "
-                                 + $"workflows={e.Workflows.Count}  {e.Executable}");
+                        ctx.Text($"{e.AppKey}  {e.AppVersion}  elements={e.Elements.Count}  successes={e.Successes}");
                     }
                     if (list.Count == 0) ctx.Text("(经验库为空：跑几次成功的操作就会自动积累)");
                 }
@@ -976,8 +1055,7 @@ public static class Commands
             {
                 var list = ExperienceStore.List();
                 var hit = app == null ? list.FirstOrDefault()
-                                      : list.FirstOrDefault(e => e.Executable.ToLowerInvariant().Contains(app!.ToLowerInvariant())
-                                                                 || e.AppName.ToLowerInvariant().Contains(app!.ToLowerInvariant()));
+                                      : list.FirstOrDefault(e => string.Equals(e.AppKey, app, StringComparison.OrdinalIgnoreCase));
                 if (hit == null)
                 {
                     return ctx.Fail(new CliError(ErrorCodes.AppNotFound, "没有匹配的应用经验", ExitCodes.TargetNotFound));
@@ -1061,14 +1139,14 @@ public static class Commands
 
     private static void EnsureGhost(SessionRecord rec, WindowInfo win)
     {
-        if (GhostClient.IsAlive(rec.GhostPipe)) return;
+        if (GhostClient.IsAlive(rec.GhostPipe, rec.Id)) return;
         GhostClient.Start(rec.GhostPipe, win.HwndHex, rec.Id);
         Thread.Sleep(200);
     }
 
     private static void GhostFeedback(SessionRecord? rec, WindowInfo win, int screenX, int screenY)
     {
-        if (rec == null || !rec.Ghost) return;
+        if (rec == null || !rec.Ghost || rec.GhostPipe != GhostClient.PipeName(rec.Id)) return;
         try
         {
             // 只发送，不重启 daemon。
@@ -1079,8 +1157,8 @@ public static class Commands
             // 后续操作静默降级（无视觉反馈），绝不为了画个光标去新建顶层窗口。
             var relX = screenX - win.Frame.Left;
             var relY = screenY - win.Frame.Top;
-            GhostClient.Send(rec.GhostPipe, new { op = "move", x = relX, y = relY }, 200);
-            GhostClient.Send(rec.GhostPipe, new { op = "click" }, 200);
+            GhostClient.Send(rec.GhostPipe, rec.Id, "move", 200, x: relX, y: relY);
+            GhostClient.Send(rec.GhostPipe, rec.Id, "click", 200);
         }
         catch
         {

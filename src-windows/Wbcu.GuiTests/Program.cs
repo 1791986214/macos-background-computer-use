@@ -1,697 +1,905 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
-using Wbcu.Contract;
+using System.Text.RegularExpressions;
 
 namespace Wbcu.GuiTests;
 
-/// <summary>
-/// 交互式 GUI 验收套件（**只能在有交互桌面的 Windows 上跑**）。
-///
-/// 它必须与 CI 分开：GitHub Actions 的 windows-latest 能编译、能跑单元测试，
-/// 但那里的桌面会话不保证有真实前台窗口、真实鼠标、真实 DPI 切换，
-/// 用它冒充「GUI 验收通过」是这个项目最不能犯的错。
-///
-/// 运行：
-///   wbcu-guitests.exe --wbcu path\to\wbcu.exe [--app path\to\wbcu-testapp-win32.exe]
-///                     [--json result.json] [--only click_uia]
-///
-/// 每个用例只有三种结论：pass / fail / skip（skip 必须写清原因）。
-/// fail 绝不被吞掉——它是这份报告里最有价值的部分。
-/// </summary>
+/// <summary>Interactive Windows acceptance for two disposable Win32 fixtures.</summary>
 internal static class Program
 {
+    private const string FixtureClass = "wbcu-testapp-main";
+    private const string GhostClass = "wbcu-ghost-overlay";
+    private const int CommandTimeoutMs = 20_000;
     private static string _wbcu = "";
     private static string _testApp = "";
+    private static string _scratch = "";
     private static string _session = "";
+    private static Process? _target;
+    private static Process? _cover;
+    private static IntPtr _hwnd;
+    private static IntPtr _coverHwnd;
     private static bool _verbose;
-    private const int CommandTimeoutMs = 90_000;
-    private const int CaseTimeoutMs = 300_000;
     private static readonly List<CaseResult> Results = new();
 
-    private sealed class CaseResult
+    private sealed record CaseResult(string Name, string Status, string Detail, object? Evidence = null);
+    private sealed class Skipped(string detail) : Exception(detail);
+    private sealed record Reply(int Code, JsonElement Json)
     {
-        public string Name { get; init; } = "";
-        public string Status { get; init; } = "skip";   // pass | fail | skip
-        public string Detail { get; init; } = "";
-        public object? Evidence { get; init; }
+        public bool Ok => Code == 0 && True(Json, "ok");
+        public string Method => Text(Json, "method");
     }
 
     private static int Main(string[] argv)
     {
         var args = ParseArgs(argv);
-        _wbcu = args.GetValueOrDefault("wbcu", FindSibling("wbcu.exe"));
-        _testApp = args.GetValueOrDefault("app", FindSibling("wbcu-testapp-win32.exe"));
+        _wbcu = Path.GetFullPath(args.GetValueOrDefault("wbcu", Path.Combine(AppContext.BaseDirectory, "wbcu.exe")));
+        _testApp = Path.GetFullPath(args.GetValueOrDefault("app", Path.Combine(AppContext.BaseDirectory, "wbcu-testapp-win32.exe")));
         var only = args.GetValueOrDefault("only", "");
-        _verbose = args.ContainsKey("verbose");
-        var jsonOut = args.GetValueOrDefault("json", "gui-test-report.json");
-
-        Console.WriteLine($"wbcu      = {_wbcu}");
-        Console.WriteLine($"test app  = {_testApp}");
-        Console.WriteLine($"desktop   = {(Environment.UserInteractive ? "interactive" : "non-interactive")}");
-        Console.WriteLine();
-
-        if (!File.Exists(_wbcu))
+        var reportPath = Path.GetFullPath(args.GetValueOrDefault("json", "gui-test-report.json"));
+        var capabilityPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "wbcu", "gui-verified.json");
+        if (reportPath.Equals(Path.GetFullPath(capabilityPath), StringComparison.OrdinalIgnoreCase))
         {
-            Console.Error.WriteLine("找不到 wbcu.exe，用 --wbcu 指定");
+            Console.Error.WriteLine("--json 需要独立报告路径。");
             return 2;
         }
-        if (!Environment.UserInteractive)
+        if (File.Exists(reportPath))
         {
-            Console.Error.WriteLine("当前会话不是交互式桌面，GUI 测试没有意义（这正是不能用 CI 冒充 GUI 验收的原因）");
-            return 3;
+            Console.Error.WriteLine("--json 需要新的报告文件。");
+            return 2;
         }
+        _verbose = args.ContainsKey("verbose");
 
         var cases = new (string Name, Action Body)[]
         {
             ("preflight", Preflight),
             ("launch_testapp", LaunchTestApp),
-            ("click_uia", ClickViaUia),
-            ("click_background", ClickInBackground),
+            ("click_uia", () => Button("click_uia", "uia_invoke", forceUia: true)),
+            ("inspect_background_control", InspectBackgroundControl),
+            ("click_background", ClickBackground),
+            ("bm_click_background_control", BmClickBackgroundControl),
             ("click_occluded", ClickOccluded),
-            ("click_wm_message", ClickCustomDrawnCanvas),
+            ("click_wm_message", ClickCanvas),
             ("type_background", TypeIntoEdit),
-            ("user_concurrency", UserConcurrency),
+            ("user_concurrency", () => throw new Skipped("未采集真实人体并发输入证据")),
             ("ghost_cursor", GhostCursor),
+            ("window_capture", WindowCapture),
             ("minimized_capture", MinimizedCapture),
-            ("multi_monitor_dpi", MultiMonitorDpi),
+            ("multi_monitor_dpi", () => throw new Skipped("未采集双屏 DPI 和跨屏落点证据")),
         };
 
-        foreach (var (name, body) in cases)
-        {
-            if (only.Length > 0 && !name.Contains(only, StringComparison.OrdinalIgnoreCase)) continue;
-            Console.Write($"[{name}] ... ");
-            var started = DateTime.UtcNow;
-            try
-            {
-                // 看门狗：任何用例卡住 5 分钟就判 fail，绝不静默空转到「335s 零产出」
-                var task = System.Threading.Tasks.Task.Run(body);
-                if (!task.Wait(CaseTimeoutMs))
-                {
-                    Add(name, "fail", $"用例超时（{CaseTimeoutMs / 1000}s）：卡在某个 wbcu 调用上");
-                }
-                else
-                {
-                    task.GetAwaiter().GetResult();
-                }
-            }
-            catch (AggregateException ae) when (ae.InnerException != null)
-            {
-                Add(name, "fail", "未捕获异常：" + ae.InnerException.GetType().Name + " " + ae.InnerException.Message);
-            }
-            catch (Exception ex)
-            {
-                Add(name, "fail", "未捕获异常：" + ex.GetType().Name + " " + ex.Message);
-            }
-            var last = Results.Count > 0 ? Results[^1] : new CaseResult { Name = name, Status = "fail", Detail = "无结果" };
-            var elapsed = (DateTime.UtcNow - started).TotalSeconds;
-            Console.WriteLine($"{last.Status.ToUpperInvariant(),-4} {elapsed,6:0.0}s  {Truncate(last.Detail, 100)}");
-        }
+        if (only.Equals("click_background_uia", StringComparison.OrdinalIgnoreCase))
+            cases = [.. cases, ("click_background_uia", () =>
+                Button("click_background_uia", "uia_invoke", requireBackground: true, forceUia: true))];
 
-        // 收尾：结束会话与覆盖层
-        if (_session.Length > 0)
+        var matches = only.Length == 0 || cases.Any(c => c.Name.Equals(only, StringComparison.OrdinalIgnoreCase));
+        var needsFixtures = only.Length == 0 || cases.Skip(2).Any(c => c.Name.Equals(only, StringComparison.OrdinalIgnoreCase)
+            && c.Name is not ("user_concurrency" or "multi_monitor_dpi"));
+        _scratch = Directory.CreateTempSubdirectory("wbcu-gui-").FullName;
+
+        try
         {
-            Run($"session end --id {_session} --json");
+            foreach (var (name, body) in cases)
+            {
+                var selected = matches && (only.Length == 0 || name.Equals(only, StringComparison.OrdinalIgnoreCase)
+                    || name == "preflight" || (needsFixtures && name == "launch_testapp"));
+                if (!selected)
+                {
+                    Record(name, "skip", matches ? $"--only {only} 未选择此项" : $"没有用例匹配 --only {only}");
+                    continue;
+                }
+                if (name != "preflight" && !Passed("preflight"))
+                {
+                    Record(name, "skip", "preflight 未通过");
+                    continue;
+                }
+                if (needsFixtures && name is not ("preflight" or "launch_testapp" or "user_concurrency" or "multi_monitor_dpi")
+                    && !Passed("launch_testapp"))
+                {
+                    Record(name, "skip", "没有本次启动并通过身份校验的合成夹具");
+                    continue;
+                }
+                RunCase(name, body);
+            }
         }
-        Run("trace stop --json");
+        finally
+        {
+            RunCase("cleanup", Cleanup);
+        }
 
         var passed = Results.Count(r => r.Status == "pass");
         var failed = Results.Count(r => r.Status == "fail");
         var skipped = Results.Count(r => r.Status == "skip");
-
+        var complete = matches && only.Length == 0 && failed == 0 && skipped == 0;
         var report = new
         {
-            ok = failed == 0,
+            ok = complete,
+            complete,
+            selection = only.Length == 0 ? "all" : only,
             timestamp = DateTime.UtcNow.ToString("O"),
             os = Environment.OSVersion.VersionString,
-            build = Environment.OSVersion.Version.Build,
-            passed,
-            failed,
-            skipped,
+            passed, failed, skipped,
+            capabilityUnlockWritten = false,
             cases = Results,
         };
-
         var json = JsonSerializer.Serialize(report, new JsonSerializerOptions
         {
             WriteIndented = true,
-            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         });
-        File.WriteAllText(jsonOut, json);
+        Directory.CreateDirectory(Path.GetDirectoryName(reportPath)!);
+        // Do not allow the report path to overwrite an existing report or capability file.
+        using (var file = new FileStream(reportPath, FileMode.CreateNew, FileAccess.Write))
+        using (var writer = new StreamWriter(file, new UTF8Encoding(false)))
+            writer.WriteLine(json);
 
-        Console.WriteLine();
-        Console.WriteLine($"pass={passed} fail={failed} skip={skipped}  报告: {Path.GetFullPath(jsonOut)}");
-
-        // 只有全部用例都真的跑过且通过，才解锁「本机已验证」的能力标记
-        if (failed == 0 && skipped == 0) WriteCapabilityUnlock();
-        else Console.WriteLine("（有 fail 或 skip：不会写入本地能力解锁文件，capabilities 仍会如实标 not_tested）");
-
-        return failed == 0 ? 0 : 1;
+        Console.WriteLine($"pass={passed} fail={failed} skip={skipped} complete={complete}  {reportPath}");
+        return failed > 0 || !matches ? 1 : complete ? 0 : 3;
     }
 
-    // ---------------- 用例 ----------------
+    private static bool Passed(string name) => Results.Any(r => r.Name == name && r.Status == "pass");
+
+    private static void RunCase(string name, Action body)
+    {
+        try
+        {
+            body();
+            if (!Results.Any(r => r.Name == name)) Record(name, "fail", "用例没有生成验收结果");
+        }
+        catch (Skipped ex) { Record(name, "skip", ex.Message); }
+        catch (Exception ex) { Record(name, "fail", ex.GetType().Name + ": " + ex.Message); }
+    }
+
+    private static void Record(string name, string status, string detail, object? evidence = null)
+    {
+        Results.Add(new CaseResult(name, status, detail, evidence));
+        Console.WriteLine($"[{name}] {status.ToUpperInvariant()}  {detail}");
+    }
 
     private static void Preflight()
     {
-        var (code, output) = Run("selftest --json");
-        var doc = Parse(output);
-        var ok = doc.RootElement.GetProperty("ok").GetBoolean();
-        Add("preflight", ok ? "pass" : "fail",
-            ok ? "引擎自检通过" : "引擎自检失败", doc.RootElement);
+        if (!OperatingSystem.IsWindows() || !Environment.UserInteractive || GetForegroundWindow() == IntPtr.Zero)
+            throw new Skipped("需要可观察的 Windows 交互桌面");
+        if (!File.Exists(_wbcu)) throw new FileNotFoundException("找不到候选 wbcu.exe");
+        SetProcessDpiAwarenessContext(new IntPtr(-4)); // physical coordinates, without claiming a dual-screen test
+        var reply = Run("selftest");
+        Require(reply.Ok, $"候选引擎自检失败，exit={reply.Code}");
+        Record("preflight", "pass", "候选引擎自检通过");
     }
 
     private static void LaunchTestApp()
     {
-        if (!File.Exists(_testApp))
-        {
-            Add("launch_testapp", "skip", "找不到测试应用：" + _testApp);
-            return;
-        }
-
-        var existing = Run("apps --json");
-        var exeName = Path.GetFileName(_testApp).ToLowerInvariant();
-        var running = JsonSerializer.Serialize(existing.Item2).Contains(exeName, StringComparison.OrdinalIgnoreCase);
-
-        if (!running)
-        {
-            Process.Start(new ProcessStartInfo { FileName = _testApp, UseShellExecute = true });
-            Thread.Sleep(1200);
-        }
-
-        var (code, output) = Run($"attach --app \"{exeName}\" --json --no-ghost");
-        var doc = Parse(output);
-        if (code != 0 || !doc.RootElement.GetProperty("ok").GetBoolean())
-        {
-            Add("launch_testapp", "fail", "attach 失败：" + Truncate(output, 200));
-            return;
-        }
-
-        _session = doc.RootElement.GetProperty("data").GetProperty("session").GetProperty("id").GetString() ?? "";
-        Add("launch_testapp", "pass", "会话 " + _session, doc.RootElement);
+        if (!File.Exists(_testApp) || !Path.GetFileName(_testApp).Equals("wbcu-testapp-win32.exe", StringComparison.OrdinalIgnoreCase))
+            throw new Skipped("需要显式指定发布包里的普通 Win32 合成夹具 wbcu-testapp-win32.exe");
+        _target = StartFixture();
+        _hwnd = WaitForWindow(_target);
+        var target = HwndHex(_hwnd);
+        var reply = Run("attach", "--app", _target.Id.ToString(), "--hwnd", target, "--new", "--no-ghost");
+        Require(reply.Ok, $"合成夹具 attach 失败，exit={reply.Code}, error={Text(reply.Json, "errorCode")}");
+        var data = Field(reply.Json, "data");
+        var session = Field(data, "session");
+        var id = Text(session, "id");
+        var window = Field(data, "window");
+        Require(Regex.IsMatch(id, "^s[0-9]{15}[0-9a-f]{4,16}$") && Text(session, "hwnd") == target
+            && Number(session, "pid") == _target.Id && Text(window, "hwnd") == target
+            && Number(window, "pid") == _target.Id && Text(window, "class") == FixtureClass
+            && reply.Method != "reuse", "attach 没有返回与本次夹具 PID/HWND 匹配的新会话");
+        _session = id;
+        RequireFixture();
+        Record("launch_testapp", "pass", "已绑定本次自启的 Win32 夹具", new { hwnd = target, pid = _target.Id });
     }
 
-    private static void ClickViaUia()
+    private static Process StartFixture() =>
+        Process.Start(new ProcessStartInfo { FileName = _testApp, UseShellExecute = false, CreateNoWindow = true })
+        ?? throw new InvalidOperationException("夹具进程启动失败");
+
+    private static IntPtr WaitForWindow(Process proc)
     {
-        if (_session.Length == 0) { Add("click_uia", "skip", "没有会话"); return; }
-
-        var before = ReadResult();
-        var (code, output) = Run($"click --id {_session} --automationid incButton --expect \"按钮=1\" --state automationid:resultText --json");
-        var after = ReadResult();
-
-        var verified = ResultVerified(output);
-        var changed = before != after;
-        var ok = verified && changed;
-
-        Add("click_uia", ok ? "pass" : "fail",
-            $"UIA 点击: verified={verified} 结果 '{before}' → '{after}'",
-            Evidence(output));
+        IntPtr hwnd = IntPtr.Zero;
+        Require(WaitUntil(() => proc.HasExited || (hwnd = FindWindow(proc.Id, FixtureClass, true)) != IntPtr.Zero),
+            "夹具窗口启动超时");
+        Require(!proc.HasExited && hwnd != IntPtr.Zero, "夹具在窗口建立前退出");
+        return hwnd;
     }
 
-    private static void ClickInBackground()
+    private static void RequireFixture()
     {
-        if (_session.Length == 0) { Add("click_background", "skip", "没有会话"); return; }
+        Require(_target is { HasExited: false } && OwnsWindow(_hwnd, _target.Id, FixtureClass), "已失去本次合成目标 HWND");
+    }
 
-        var (_, stateOut) = Run($"session state --id {_session} --json");
-        var frontBefore = ForegroundInfo();
+    private static Reply Session(string command, params string[] parameters)
+    {
+        RequireFixture();
+        return Run([command, "--id", _session, .. parameters]);
+    }
 
-        var before = ReadResult();
-        var (code, output) = Run($"click --id {_session} --automationid incButton --json");
-        var after = ReadResult();
-        var frontAfter = ForegroundInfo();
-
-        var env = Parse(output);
-        var frontPreserved = env.RootElement.TryGetProperty("data", out var data)
-                             && data.TryGetProperty("safety", out var safety)
-                             && safety.TryGetProperty("frontAppPreserved", out var fp)
-                             && fp.ValueKind == JsonValueKind.True;
-
-        var ok = before != after && frontAfter == frontBefore;
-        Add("click_background", ok ? "pass" : "fail",
-            $"结果 '{before}' → '{after}'；前台 {frontBefore} → {frontAfter}；引擎自报 frontAppPreserved={frontPreserved}",
-            Evidence(output));
-
-        if (ok && !frontPreserved)
-        {
-            Add("click_background_note", "fail",
-                "结果正确但引擎自报 frontAppPreserved=false —— 自报与实测不一致，必须查清");
-        }
+    private static void ClickBackground()
+    {
+        Button("click_background", "win32_bm_click", requireBackground: true);
     }
 
     private static void ClickOccluded()
     {
-        if (_session.Length == 0) { Add("click_occluded", "skip", "没有会话"); return; }
-
-        // 用一个真实窗口盖住目标（记事本最省事），SetWindowPos 不激活它
-        Run("launch --app notepad --json");
-        Thread.Sleep(900);
-        var (_, winsOut) = Run("windows --app notepad --json");
-        var target = WindowRect();
-        IntPtr cover = IntPtr.Zero;
-
-        try
-        {
-            var doc = Parse(winsOut);
-            foreach (var w in doc.RootElement.GetProperty("windows").EnumerateArray())
-            {
-                var hwndStr = w.GetProperty("hwnd").GetString();
-                if (WindowEnumeratorCompat.TryParse(hwndStr, out var h)) { cover = h; break; }
-            }
-        }
-        catch { }
-
-        if (cover == IntPtr.Zero || target.w == 0)
-        {
-            Add("click_occluded", "skip", "拿不到遮挡窗口或目标矩形");
-            return;
-        }
-
-        SetWindowPos(cover, IntPtr.Zero, target.x, target.y, target.w, target.h,
-                     SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
-        Thread.Sleep(350);
-
-        var before = ReadResult();
-        var (code, output) = Run($"click --id {_session} --automationid incButton --json");
-        var after = ReadResult();
-
-        var verified = ResultVerified(output);
-        var method = MethodOf(output);
-        var ok = verified && before != after;
-
-        Add("click_occluded", ok ? "pass" : "fail",
-            $"遮挡下点击: verified={verified} method={method} 结果 '{before}' → '{after}'",
-            Evidence(output));
-
-        // 恢复：把记事本挪开，不杀进程（避免影响用户可能自己开的记事本）
-        SetWindowPos(cover, IntPtr.Zero, 40, 40, 600, 400, SWP_NOACTIVATE | SWP_NOZORDER);
+        Button("click_occluded", "win32_bm_click", requireBackground: true, requireCover: true);
     }
 
-    private static void ClickCustomDrawnCanvas()
+    private static void EnsureCover(bool occluded, int controlId = 101)
     {
-        if (_session.Length == 0) { Add("click_wm_message", "skip", "没有会话"); return; }
+        RequireFixture();
+        if (_cover is null)
+        {
+            _cover = StartFixture();
+            _coverHwnd = WaitForWindow(_cover);
+        }
+        Require(!_cover.HasExited && OwnsWindow(_coverHwnd, _cover.Id, FixtureClass), "已失去本次启动的遮挡夹具");
+        var target = Bounds(_hwnd);
+        // Keep the cover on-screen while leaving the target's upper controls exposed in the background case.
+        int x = occluded ? target.Left : target.Left + (target.Right - target.Left) / 2;
+        int y = occluded ? target.Top : target.Bottom - 120;
+        int w = occluded ? target.Right - target.Left : 280;
+        int h = occluded ? target.Bottom - target.Top : 120;
+        Require(SetWindowPos(_coverHwnd, IntPtr.Zero, x, y, w, h, 0x0010 | 0x0040 | 0x4000), "无法布置合成遮挡夹具");
 
-        // 自绘画布没有 UIA 语义，只能按坐标投递消息。
-        // 布局常量来自 Wbcu.TestApp.Win32（我们自己的测试靶子，允许硬编码）。
-        var r = WindowRect();
-        if (r.w == 0) { Add("click_wm_message", "skip", "拿不到窗口矩形"); return; }
+        // This is test setup, before the action's observation window. Only activate a window we own.
+        if (GetForegroundWindow() != _coverHwnd) SetForegroundWindow(_coverHwnd);
+        if (!WaitUntil(() => GetForegroundWindow() == _coverHwnd, 2000))
+            throw new Skipped("Windows 未允许合成遮挡夹具进入前台，后台动作未执行");
+        if (!WaitUntil(() => HasBackgroundGeometry(controlId, occluded), 2000))
+            throw new Skipped(occluded ? "未独立观测到合成夹具覆盖目标控件" : "未独立观测到后台控件无遮蔽");
+    }
 
-        var clientOrigin = ClientOrigin();
-        var x = clientOrigin.x + 310 + 180;
-        var y = clientOrigin.y + 215 + 40;
+    private static bool HasBackgroundGeometry(int controlId, bool occluded)
+    {
+        if (_cover is not { HasExited: false } || !OwnsWindow(_coverHwnd, _cover.Id, FixtureClass)
+            || GetForegroundWindow() != _coverHwnd)
+            return false;
+        return GetAncestor(WindowFromPoint(ChildCenter(controlId)), 2) == (occluded ? _coverHwnd : _hwnd);
+    }
 
-        var before = ReadCanvas();
-        var (code, output) = Run($"click --id {_session} --x {x} --y {y} --json");
-        var after = ReadCanvas();
+    private static (IntPtr Hwnd, int X, int Y) BackgroundBaseline(int controlId, bool occluded)
+    {
+        if (!HasBackgroundGeometry(controlId, occluded))
+            throw new Skipped("动作开始前失去合成前台或已确认的遮挡关系");
+        var desk = Desktop();
+        if (desk.Hwnd != _coverHwnd) throw new Skipped("动作开始前合成前台已经改变");
+        return desk;
+    }
 
-        var method = MethodOf(output);
-        var ok = before != after || method.Contains("wm_message");
+    private sealed record ForegroundSample(IntPtr Hwnd, IntPtr ActualForeground, long At, long Received, string Source);
+    private sealed record TimelineEntry(string Window, string ActualForeground, bool TargetForeground,
+        bool CoverForeground, string Source, string Phase, long AtMs, long ReceivedMs);
+    private sealed record FocusCounts(int Activated, int Deactivated, int FocusGained)
+    {
+        public FocusCounts Delta(FocusCounts before) =>
+            new(Activated - before.Activated, Deactivated - before.Deactivated, FocusGained - before.FocusGained);
+    }
+    private sealed record FocusEvidence(FocusCounts TargetBefore, FocusCounts TargetAfter,
+        FocusCounts TargetDelta, FocusCounts? CoverBefore, FocusCounts? CoverAfter, FocusCounts? CoverDelta);
 
-        Add("click_wm_message", ok ? "pass" : "fail",
-            $"画布点击: method={method} 计数 '{before}' → '{after}'",
-            Evidence(output));
+    private static FocusCounts NativeFocus(IntPtr hwnd)
+    {
+        int Read(int field)
+        {
+            Require(SendMessageTimeoutValue(hwnd, 0x8120, new IntPtr(field), IntPtr.Zero, 0x0002, 500,
+                out var value) != IntPtr.Zero, "合成夹具焦点计数读取超时");
+            return value.ToInt32();
+        }
+
+        if (Read(0) != 0x574246) throw new Skipped("此合成夹具没有 WM_ACTIVATE / WM_SETFOCUS 计数支持");
+        return new FocusCounts(Read(1), Read(2), Read(3));
+    }
+    private sealed record Observation(IntPtr ForegroundAfter, bool ForegroundChanged, bool CursorChanged,
+        bool TargetObservedInForeground, bool TimelineOverflow, long SetupMs, long CommandMs,
+        long ObserveAfterMs, IReadOnlyList<TimelineEntry> ForegroundTimeline, FocusEvidence NativeFocus);
+
+    private static string WindowRole(IntPtr hwnd) =>
+        hwnd != IntPtr.Zero && hwnd == _hwnd ? "target" : hwnd != IntPtr.Zero && hwnd == _coverHwnd ? "cover" : "other";
+
+    private static Reply ObservedSession(Action beforeLaunch, string command, params string[] parameters)
+    {
+        RequireFixture();
+        return Run([command, "--id", _session, .. parameters], beforeLaunch);
+    }
+
+    private static ((IntPtr Hwnd, int X, int Y) Baseline, T Result, Observation Observation) ObserveAction<T>(
+        Func<(IntPtr Hwnd, int X, int Y)> prepare, Func<Action, T> act)
+    {
+        using var stop = new CancellationTokenSource();
+        var ready = new TaskCompletionSource<bool>();
+        var setupStarted = GetTickCount64();
+        var samples = new List<ForegroundSample>();
+        var cursorSamples = new List<long>();
+        var overflow = false;
+        var baselined = 0;
+        (IntPtr Hwnd, int X, int Y) baseline = default;
+        long commandStarted = 0;
+        long commandFinished = 0;
+        FocusCounts? targetBefore = null, coverBefore = null;
+
+        void Add(ForegroundSample sample)
+        {
+            if (samples.Count < 256) samples.Add(sample);
+            else overflow = true;
+        }
+
+        var observer = Task.Factory.StartNew(() =>
+        {
+            // The callback may arrive after the event. Use the native 32-bit event tick, unwrapped
+            // near the 64-bit observation tick, to decide whether it belongs to setup or the action.
+            PeekMessageW(out _, IntPtr.Zero, 0, 0, 0);
+            WinEventCallback callback = (_, _, hwnd, _, _, _, timestamp) =>
+            {
+                var received = GetTickCount64();
+                var eventAge = unchecked((int)((uint)received - timestamp));
+                if (eventAge < 0 || eventAge > received - setupStarted + 1000)
+                    Add(new ForegroundSample(hwnd, GetForegroundWindow(), received, received, "winEventUnknownTime"));
+                else
+                    Add(new ForegroundSample(hwnd, GetForegroundWindow(), received - eventAge, received, "winEvent"));
+            };
+            var hook = SetWinEventHook(3, 3, IntPtr.Zero, callback, 0, 0, 0);
+            ready.TrySetResult(hook != IntPtr.Zero);
+            if (hook == IntPtr.Zero) return;
+            try
+            {
+                var lastForeground = new IntPtr(-1);
+                do
+                {
+                    while (PeekMessageW(out var message, IntPtr.Zero, 0, 0, 1)) DispatchMessageW(ref message);
+                    var foreground = GetForegroundWindow();
+                    var now = GetTickCount64();
+                    if (foreground != lastForeground)
+                    {
+                        Add(new ForegroundSample(foreground, foreground, now, now, "sample"));
+                        lastForeground = foreground;
+                    }
+                    if (Volatile.Read(ref baselined) != 0 &&
+                        (!GetCursorPos(out var cursor) || cursor.X != baseline.X || cursor.Y != baseline.Y))
+                    {
+                        if (cursorSamples.Count < 4096) cursorSamples.Add(now);
+                        else overflow = true;
+                    }
+                } while (!stop.Token.WaitHandle.WaitOne(10));
+
+                while (PeekMessageW(out var pending, IntPtr.Zero, 0, 0, 1)) DispatchMessageW(ref pending);
+            }
+            finally
+            {
+                UnhookWinEvent(hook);
+                GC.KeepAlive(callback);
+            }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+        T result;
+        try
+        {
+            if (!ready.Task.Wait(1000) || !ready.Task.Result)
+                throw new Skipped("未能启动独立 WinEvent 前台观察，动作未执行");
+            baseline = prepare();
+            Volatile.Write(ref baselined, 1);
+            // Drain setup transitions while retaining their timestamps in the receipt.
+            Thread.Sleep(120);
+            result = act(() =>
+            {
+                targetBefore = NativeFocus(_hwnd);
+                coverBefore = _coverHwnd == IntPtr.Zero ? null : NativeFocus(_coverHwnd);
+                var current = Desktop();
+                if (current != baseline) throw new Skipped("命令启动前前台或鼠标基线已变，动作未执行");
+                commandStarted = GetTickCount64();
+            });
+            commandFinished = GetTickCount64();
+            // Continue observing subsequent provider events without moving either fixture.
+            Thread.Sleep(120);
+        }
+        finally
+        {
+            stop.Cancel();
+            observer.GetAwaiter().GetResult();
+        }
+        Require(commandStarted != 0 && commandFinished >= commandStarted, "缺少动作时间边界");
+        var end = Desktop();
+        var observedUntil = GetTickCount64();
+        // Events at the start tick are counted as action events. Unknown-clock events are also
+        // counted conservatively once delivered during observation of the action.
+        bool InAction(ForegroundSample sample) => sample.At >= commandStarted ||
+            (sample.Source == "winEventUnknownTime" && sample.Received >= commandStarted);
+        var targetAfter = NativeFocus(_hwnd);
+        var coverAfter = coverBefore == null ? null : NativeFocus(_coverHwnd);
+        var focus = new FocusEvidence(targetBefore!, targetAfter, targetAfter.Delta(targetBefore!),
+            coverBefore, coverAfter, coverAfter?.Delta(coverBefore!));
+        var timeline = samples.Select(sample => new TimelineEntry(WindowRole(sample.Hwnd),
+            WindowRole(sample.ActualForeground), sample.ActualForeground == _hwnd,
+            _coverHwnd != IntPtr.Zero && sample.ActualForeground == _coverHwnd, sample.Source,
+            sample.Source == "winEventUnknownTime" ? "unknown" :
+            sample.At < commandStarted ? "setup" : sample.At <= commandFinished ? "command" : "afterCommand",
+            sample.At - commandStarted, sample.Received - commandStarted)).ToArray();
+        return (baseline, result, new Observation(end.Hwnd,
+            end.Hwnd != baseline.Hwnd || samples.Any(sample => InAction(sample) && sample.Hwnd != baseline.Hwnd),
+            end.X != baseline.X || end.Y != baseline.Y || cursorSamples.Any(tick => tick >= commandStarted),
+            end.Hwnd == _hwnd || samples.Any(sample => InAction(sample) && sample.Hwnd == _hwnd),
+            overflow, commandStarted - setupStarted, commandFinished - commandStarted,
+            observedUntil - commandFinished, timeline, focus));
+    }
+
+    private static object ActionEvidence(Reply reply, Observation observation, IntPtr baseline,
+                                         bool geometryPreserved, bool identityOk)
+    {
+        var verification = Field(reply.Json, "verification");
+        var engineSafety = Field(Field(reply.Json, "data"), "safety");
+        return new
+        {
+            exit = reply.Code,
+            engineOk = reply.Ok,
+            method = reply.Method,
+            delivered = True(reply.Json, "delivered"),
+            verified = True(reply.Json, "verified"),
+            verification = Text(verification, "result"),
+            verificationMethod = Text(verification, "verificationMethod"),
+            foregroundBefore = HwndHex(baseline),
+            foregroundAfter = HwndHex(observation.ForegroundAfter),
+            targetHwnd = HwndHex(_hwnd),
+            coverHwnd = HwndHex(_coverHwnd),
+            observation.ForegroundChanged,
+            observation.CursorChanged,
+            observation.TargetObservedInForeground,
+            observation.TimelineOverflow,
+            observation.SetupMs,
+            observation.CommandMs,
+            observation.ObserveAfterMs,
+            observation.ForegroundTimeline,
+            observation.NativeFocus,
+            engineForegroundBefore = Text(engineSafety, "foregroundBefore"),
+            engineFrontAppPreserved = True(reply.Json, "frontAppPreserved"),
+            engineCursorPreserved = True(reply.Json, "physicalCursorPreserved"),
+            geometryPreserved,
+            identityOk,
+        };
+    }
+
+    private static bool IndependentDesktopPreserved(Observation observation, IntPtr baseline)
+    {
+        var focus = observation.NativeFocus;
+        return !observation.TimelineOverflow && !observation.ForegroundChanged && !observation.CursorChanged
+            && (baseline != _coverHwnd || (focus.TargetDelta == new FocusCounts(0, 0, 0)
+                && focus.CoverDelta is { Activated: 0, Deactivated: 0 }));
+    }
+
+    private static bool DesktopPreserved(Reply reply, Observation observation, IntPtr baseline) =>
+        IndependentDesktopPreserved(observation, baseline) && SafetyPreserved(reply);
+
+    private static void Button(string name, string method, bool requireBackground = false, bool requireCover = false, bool forceUia = false)
+    {
+        var before = Counters();
+        var expected = $"结果: 按钮={before.Button + 1} 画布={before.Canvas}";
+        var (desk, reply, observation) = ObserveAction(() =>
+        {
+            if (!requireBackground) return Desktop();
+            EnsureCover(requireCover);
+            return BackgroundBaseline(101, requireCover);
+        }, start =>
+        {
+            string[] arguments = ["--automationid", "101", "--state", "automationid:106", "--expect", expected, "--no-experience"];
+            return ObservedSession(start, "click", forceUia ? [.. arguments, "--mode", "uia"] : arguments);
+        });
+        var after = Counters();
+        var geometry = !requireBackground || HasBackgroundGeometry(101, requireCover);
+        var identity = CaptureActionIdentity(reply);
+        var ok = ActionSucceeded(reply) && reply.Method == method
+            && after == (before.Button + 1, before.Canvas) && DesktopPreserved(reply, observation, desk.Hwnd) && geometry && identity;
+        Record(name, ok ? "pass" : "fail",
+            $"独立按钮计数 {before.Button} → {after.Button}; method={reply.Method}",
+            ActionEvidence(reply, observation, desk.Hwnd, geometry, identity));
+    }
+
+    private static void InspectBackgroundControl()
+    {
+        var before = Counters();
+        var (desk, reply, observation) = ObserveAction(() =>
+        {
+            EnsureCover(occluded: false);
+            return BackgroundBaseline(101, occluded: false);
+        }, start => ObservedSession(start, "inspect"));
+        var after = Counters();
+        var geometry = HasBackgroundGeometry(101, occluded: false);
+        var elements = Field(Field(reply.Json, "data"), "elements");
+        var sawControl = elements.ValueKind == JsonValueKind.Array &&
+            elements.EnumerateArray().Any(element => Text(element, "automationId") == "101");
+        var ok = reply.Ok && sawControl && before == after && geometry && IndependentDesktopPreserved(observation, desk.Hwnd);
+        Record("inspect_background_control", ok ? "pass" : "fail", $"只读 inspect，独立计数 {before} → {after}",
+            ActionEvidence(reply, observation, desk.Hwnd, geometry, sawControl));
+    }
+
+    private static void BmClickBackgroundControl()
+    {
+        var before = Counters();
+        var button = Child(101);
+        var name = new StringBuilder(30);
+        Require(GetClassNameW(button, name, name.Capacity) != 0 && name.ToString() == "Button",
+            "本次受控 HWND 不是原生 Button");
+        var (desk, messageReturned, observation) = ObserveAction(() =>
+        {
+            EnsureCover(occluded: false);
+            return BackgroundBaseline(101, occluded: false);
+        }, start =>
+        {
+            Require(button == Child(101), "原生 Button HWND 改变");
+            start();
+            // BM_CLICK is sent to the actual Button, never to its parent.
+            return SendMessageTimeoutValue(button, 0x00F5, IntPtr.Zero, IntPtr.Zero, 0x0022, 500,
+                out _) != IntPtr.Zero;
+        });
+        var after = Counters();
+        var changedExactlyOnce = after == (before.Button + 1, before.Canvas);
+        var geometry = HasBackgroundGeometry(101, occluded: false);
+        var ok = messageReturned && changedExactlyOnce && geometry && IndependentDesktopPreserved(observation, desk.Hwnd);
+        Record("bm_click_background_control", ok ? "pass" : "fail", $"原生 BM_CLICK，独立计数 {before} → {after}",
+            new { messageReturned, changedExactlyOnce, geometryPreserved = geometry, observation.ForegroundChanged,
+                observation.CursorChanged, observation.TargetObservedInForeground, observation.TimelineOverflow,
+                observation.SetupMs, observation.CommandMs, observation.ObserveAfterMs,
+                observation.ForegroundTimeline, observation.NativeFocus });
+    }
+
+    private static void ClickCanvas()
+    {
+        var before = Counters();
+        var expected = $"结果: 按钮={before.Button} 画布={before.Canvas + 1}";
+        var (desk, reply, observation) = ObserveAction(() =>
+        {
+            EnsureCover(occluded: false, controlId: 108);
+            return BackgroundBaseline(108, occluded: false);
+        }, start =>
+        {
+            var center = ChildCenter(108);
+            return ObservedSession(start, "click", "--x", center.X.ToString(), "--y", center.Y.ToString(),
+                "--coord-space", "screen", "--state", "automationid:106", "--expect", expected, "--no-experience");
+        });
+        var after = Counters();
+        var geometry = HasBackgroundGeometry(108, occluded: false);
+        var identity = CaptureActionIdentity(reply);
+        var ok = ActionSucceeded(reply) && reply.Method == "wm_message" && after == (before.Button, before.Canvas + 1)
+            && DesktopPreserved(reply, observation, desk.Hwnd) && geometry && identity;
+        Record("click_wm_message", ok ? "pass" : "fail", $"独立画布计数 {before.Canvas} → {after.Canvas}",
+            ActionEvidence(reply, observation, desk.Hwnd, geometry, identity));
     }
 
     private static void TypeIntoEdit()
     {
-        if (_session.Length == 0) { Add("type_background", "skip", "没有会话"); return; }
-
-        var text = "wbcu-" + DateTime.Now.ToString("HHmmss");
-        var (code, output) = Run($"type --id {_session} --text {text} --controltype Edit --expect {text} --state controltype:Edit --json");
-        var (_, verifyOut) = Run($"verify --id {_session} --expect {text} --state controltype:Edit --json");
-
-        var ok = ResultVerified(output) || ResultOk(verifyOut);
-        Add("type_background", ok ? "pass" : "fail",
-            $"文本写入: method={MethodOf(output)} 期望 '{text}'", Evidence(output));
-    }
-
-    private static void UserConcurrency()
-    {
-        if (_session.Length == 0) { Add("user_concurrency", "skip", "没有会话"); return; }
-
-        // 阶段 A：无用户输入时，引擎必须做到「不动真实鼠标、不抢前台」
-        var beforeA = ReadResult();
-        var (_, outA) = Run($"click --id {_session} --automationid incButton --json");
-        var afterA = ReadResult();
-
-        var cursorPreserved = FieldTrue(outA, "safety", "physicalCursorPreserved");
-        var frontPreserved = FieldTrue(outA, "safety", "frontAppPreserved");
-
-        // 阶段 B：模拟用户持续移动真实鼠标 + 引擎同时点击
-        var stop = false;
-        var moved = 0;
-        var thread = new Thread(() =>
+        var before = ChildText(102);
+        var text = "wbcu-" + Guid.NewGuid().ToString("N")[..8];
+        var (desk, reply, observation) = ObserveAction(() =>
         {
-            var i = 0;
-            while (!Volatile.Read(ref stop))
-            {
-                MoveCursor(600 + (i % 40), 400 + (i % 30));
-                i++; moved++;
-                Thread.Sleep(12);
-            }
-        }) { IsBackground = true };
-        thread.Start();
-
-        var beforeB = ReadResult();
-        var (_, outB) = Run($"click --id {_session} --automationid incButton --json");
-        var afterB = ReadResult();
-
-        Volatile.Write(ref stop, true);
-        thread.Join(600);
-
-        var okB = ResultVerified(outB) && beforeB != afterB;
-        var ok = beforeA != afterA && cursorPreserved && frontPreserved && okB;
-
-        Add("user_concurrency", ok ? "pass" : "fail",
-            $"A: 结果 {beforeA}→{afterA}, cursorPreserved={cursorPreserved}, frontPreserved={frontPreserved}; "
-            + $"B: 用户移动 {moved} 次期间点击 {beforeB}→{afterB} verified={ResultVerified(outB)}",
-            Evidence(outB));
+            EnsureCover(occluded: false, controlId: 102);
+            return BackgroundBaseline(102, occluded: false);
+        }, start => ObservedSession(start, "type", "--text", text, "--automationid", "102",
+            "--state", "automationid:102", "--expect", text));
+        var after = ChildText(102);
+        var geometry = HasBackgroundGeometry(102, occluded: false);
+        var identity = Text(Field(reply.Json, "data"), "session") == _session;
+        var ok = ActionSucceeded(reply) && before != text && after == text &&
+            DesktopPreserved(reply, observation, desk.Hwnd) && geometry && identity;
+        Record("type_background", ok ? "pass" : "fail",
+            $"独立读取合成编辑框{(after == text ? "确认写入" : "未确认写入")}; method={reply.Method}",
+            ActionEvidence(reply, observation, desk.Hwnd, geometry, identity));
     }
 
     private static void GhostCursor()
     {
-        if (_session.Length == 0) { Add("ghost_cursor", "skip", "没有会话"); return; }
+        RequireFixture();
+        var desk = Desktop();
+        var start = Run("ghost", "start", "--id", _session);
+        Require(start.Ok, "无法启动本次会话的 overlay");
+        var status = Run("ghost", "status", "--id", _session);
+        var pid = Number(status.Json, "pid");
+        Require(status.Code == 0 && True(status.Json, "alive") && Text(status.Json, "sessionId") == _session && pid > 0,
+            "覆盖层状态没有确认会话所有者");
+        var move = Run("ghost", "move", "--id", _session, "--x", "60", "--y", "60");
+        Require(move.Ok, "覆盖层移动未受理");
+        var shown = WaitUntil(() => FindWindow(pid, GhostClass, true) != IntPtr.Zero, 1500);
+        var stop = Run("ghost", "stop", "--id", _session);
+        var after = Run("ghost", "status", "--id", _session);
+        Require(stop.Ok && True(stop.Json, "stopped") && after.Code != 0 && !True(after.Json, "alive")
+            && FindWindow(pid, GhostClass, false) == IntPtr.Zero && Desktop() == desk,
+            "覆盖层清理、窗口退场或不抢前台的证据不足");
+        RequireFixture();
+        if (!shown) throw new Skipped("已核对会话所有权和退场，未独立观测到可见覆盖窗");
+        Record("ghost_cursor", "pass", "独立观测到本次会话的覆盖窗出现并退场");
+    }
 
-        var (_, startOut) = Run($"ghost start --id {_session} --json");
-        Thread.Sleep(300);
-        var (_, moveOut) = Run($"ghost move --id {_session} --x 60 --y 60 --json");
-        var (_, clickOut) = Run($"ghost click --id {_session} --json");
-        var (_, statusOut) = Run($"ghost status --id {_session} --json");
-        var (_, stopOut) = Run($"ghost stop --id {_session} --json");
-        Thread.Sleep(300);
-        var (stopCode, statusAfter) = Run($"ghost status --id {_session} --json");
+    private static void WindowCapture()
+    {
+        var output = Path.Combine(_scratch, "fixture.png");
+        var reply = Session("capture", "--out", output, "--no-worker");
+        Require(reply.Ok && File.Exists(output), $"合成窗口采集失败，exit={reply.Code}");
+        var data = Field(reply.Json, "data");
+        var width = Number(data, "width");
+        var height = Number(data, "height");
+        Require(width > 0 && height > 0 && Text(data, "targetHwnd") == HwndHex(_hwnd)
+            && Number(data, "targetPid") == _target!.Id && reply.Method.StartsWith("graphics_capture", StringComparison.Ordinal)
+            && Field(data, "isStale").ValueKind == JsonValueKind.False, "截图回执未确认 WGC 目标与新鲜性");
+        var canvasPixels = CountCanvasPixels(output, width, height);
+        Require(canvasPixels > 100, "PNG 像素未独立确认合成画布标志色");
+        RequireFixture();
+        Record("window_capture", "pass", "本次合成 HWND 的 WGC 回执、PNG 尺寸与画布像素一致",
+            new { width, height, canvasPixels, method = reply.Method });
+    }
 
-        var alive = ResultOk(statusOut);
-        var stopped = stopCode != 0; // stop 之后 status 必须失败，才算真的停了
-
-        Add("ghost_cursor", alive && stopped ? "pass" : "fail",
-            $"覆盖层：alive={alive} move={ResultOk(moveOut)} click={ResultOk(clickOut)} 停止后仍在={!stopped}",
-            Evidence(statusOut));
+    private static int CountCanvasPixels(string path, int width, int height)
+    {
+        using var file = File.OpenRead(path);
+        Require(width <= 8192 && height <= 8192 && file.Length <= 32 * 1024 * 1024, "夹具 PNG 尺寸超出测试上限");
+        Span<byte> header = stackalloc byte[33];
+        file.ReadExactly(header);
+        Require(header[..8].SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })
+            && header[12..16].SequenceEqual("IHDR"u8) && BinaryPrimitives.ReadInt32BigEndian(header[8..]) == 13
+            && BinaryPrimitives.ReadInt32BigEndian(header[16..]) == width
+            && BinaryPrimitives.ReadInt32BigEndian(header[20..]) == height
+            && header[24] == 8 && header[25] == 6 && header[28] == 0,
+            "夹具 PNG 格式或尺寸与回执不符");
+        Span<byte> chunk = stackalloc byte[8];
+        file.ReadExactly(chunk);
+        var len = BinaryPrimitives.ReadInt32BigEndian(chunk);
+        // The native fixture capture uses the repo PNG writer: one IDAT, RGBA, no row filters.
+        Require(chunk[4..].SequenceEqual("IDAT"u8) && len > 0 && len <= file.Length - file.Position - 4,
+            "夹具 PNG 缺少有效压缩数据");
+        var compressed = new byte[len];
+        file.ReadExactly(compressed);
+        using var zlib = new ZLibStream(new MemoryStream(compressed), CompressionMode.Decompress);
+        var row = new byte[1 + width * 4];
+        var count = 0;
+        for (var y = 0; y < height; y++)
+        {
+            zlib.ReadExactly(row);
+            Require(row[0] == 0, "夹具 PNG 使用了未知的行滤镜");
+            for (var x = 1; x < row.Length; x += 4)
+            {
+                // Wbcu.TestApp.Win32 writes COLORREF 0x00F0E8E0 in its canvas.
+                if (Math.Abs(row[x] - 0xE0) <= 5 && Math.Abs(row[x + 1] - 0xE8) <= 5
+                    && Math.Abs(row[x + 2] - 0xF0) <= 5 && row[x + 3] == 255)
+                    count++;
+            }
+        }
+        Require(zlib.ReadByte() == -1, "夹具 PNG 含额外像素数据");
+        return count;
     }
 
     private static void MinimizedCapture()
     {
-        if (_session.Length == 0) { Add("minimized_capture", "skip", "没有会话"); return; }
-
-        var hwnd = SessionHwnd();
-        if (hwnd == IntPtr.Zero) { Add("minimized_capture", "skip", "拿不到 hwnd"); return; }
-
-        ShowWindow(hwnd, SW_MINIMIZE);
-        Thread.Sleep(400);
-
-        var (code, output) = Run($"capture --id {_session} --json");
-        var doc = Parse(output);
-        var errorCode = doc.RootElement.TryGetProperty("errorCode", out var ec) ? ec.GetString() : "";
-
-        ShowWindow(hwnd, SW_RESTORE);
-        Thread.Sleep(400);
-
-        var honest = code != 0 && errorCode == "window_minimized";
-        Add("minimized_capture", honest ? "pass" : "fail",
-            honest
-                ? "最小化时如实报 window_minimized（没有假装截到黑图）"
-                : $"最小化时返回了意外的结果：exit={code} errorCode={errorCode}",
-            Evidence(output));
+        RequireFixture();
+        var output = Path.Combine(_scratch, "minimized.png");
+        Require(ShowWindowAsync(_hwnd, 7) && WaitUntil(() => IsIconic(_hwnd), 1500), "合成窗口未进入最小化状态");
+        var reply = Session("capture", "--out", output, "--no-worker");
+        Require(reply.Code != 0 && Text(reply.Json, "errorCode") == "window_minimized" && !File.Exists(output)
+            && IsIconic(_hwnd), "最小化采集没有按 window_minimized 拒绝，或生成了输出");
+        RequireFixture();
+        // This fixture is disposable. Cleanup closes it while minimized.
+        Record("minimized_capture", "pass", "合成窗口的最小化采集返回 window_minimized，未写出 PNG");
     }
 
-    private static void MultiMonitorDpi()
+    private static void Cleanup()
     {
-        var monitors = new List<string>();
-        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr h, IntPtr hdc, ref RECT rect, IntPtr data) =>
+        var failures = new List<string>();
+        if (_session.Length > 0)
         {
-            monitors.Add($"{rect.Left},{rect.Top} {rect.Right - rect.Left}x{rect.Bottom - rect.Top}");
-            return true;
-        }, IntPtr.Zero);
-
-        if (monitors.Count < 2)
-        {
-            Add("multi_monitor_dpi", "skip",
-                $"只有 {monitors.Count} 块显示器，多屏 DPI 无法验证（需要实机双屏）");
-            return;
-        }
-
-        Add("multi_monitor_dpi", "skip",
-            "检测到 " + monitors.Count + " 块显示器，但自动化的跨屏 DPI 断言需要人工确认光标落点；"
-            + "本轮仅记录几何：" + string.Join(" | ", monitors));
-    }
-
-    // ---------------- 引擎调用辅助 ----------------
-
-    private static (int Code, string Output) Run(string args)
-    {
-        if (_verbose) Console.Write($"\n    > wbcu {args}\n    ");
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = _wbcu,
-            Arguments = args,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-        };
-
-        using var p = Process.Start(psi)!;
-
-        // 必须异步读：同步 ReadToEnd + 先读 stdout 再读 stderr 是经典死锁点，
-        // 而只要有一个子进程（历史上是 ghost 守护进程）继承了句柄，就永远等不到 EOF。
-        var stdoutTask = p.StandardOutput.ReadToEndAsync();
-        var stderrTask = p.StandardError.ReadToEndAsync();
-
-        if (!p.WaitForExit(CommandTimeoutMs))
-        {
-            try { p.Kill(entireProcessTree: true); } catch { }
-            var partial = (stdoutTask.IsCompleted ? stdoutTask.Result : "") + "\n[TIMEOUT]";
-            return (-9, partial.Trim());
-        }
-
-        var stdout = stdoutTask.GetAwaiter().GetResult();
-        var stderr = stderrTask.GetAwaiter().GetResult();
-        if (p.ExitCode != 0 && stdout.Trim().Length == 0) stdout = stderr;
-        return (p.ExitCode, stdout);
-    }
-
-    private static JsonDocument Parse(string json)
-    {
-        var start = json.IndexOf('{');
-        if (start < 0) return JsonDocument.Parse("{}");
-        return JsonDocument.Parse(json.Substring(start));
-    }
-
-    private static bool ResultOk(string json)
-    {
-        try { return Parse(json).RootElement.TryGetProperty("ok", out var ok) && ok.GetBoolean(); }
-        catch { return false; }
-    }
-
-    private static bool ResultVerified(string json)
-    {
-        try
-        {
-            var doc = Parse(json);
-            if (!doc.RootElement.TryGetProperty("verification", out var v)) return false;
-            var result = v.GetProperty("result").GetString();
-            return result is "success" or "already_satisfied";
-        }
-        catch { return false; }
-    }
-
-    private static string MethodOf(string json)
-    {
-        try
-        {
-            var doc = Parse(json);
-            return doc.RootElement.TryGetProperty("method", out var m) ? m.GetString() ?? "" : "";
-        }
-        catch { return ""; }
-    }
-
-    private static bool FieldTrue(string json, string section, string field)
-    {
-        try
-        {
-            var doc = Parse(json);
-            if (!doc.RootElement.TryGetProperty("data", out var d)) return false;
-            if (!d.TryGetProperty(section, out var s)) return false;
-            if (!s.TryGetProperty(field, out var f)) return false;
-            return f.ValueKind == JsonValueKind.True;
-        }
-        catch { return false; }
-    }
-
-    private static object? Evidence(string json)
-    {
-        try { return JsonSerializer.Deserialize<object>(json); } catch { return json; }
-    }
-
-    private static string ReadResult()
-    {
-        var (_, output) = Run($"inspect --id {_session} --json --max 400");
-        try
-        {
-            var doc = Parse(output);
-            foreach (var el in doc.RootElement.GetProperty("data").GetProperty("elements").EnumerateArray())
+            try
             {
-                var aid = el.GetProperty("automationId").GetString();
-                if (aid is "resultText" or "106" or "")
+                var end = Run("session", "end", "--id", _session);
+                if (!end.Ok || Text(end.Json, "endedSession") != _session || !True(end.Json, "ghostStopped"))
+                    failures.Add("会话或覆盖层清理未获确认");
+            }
+            catch (Exception ex) { failures.Add("会话清理: " + ex.Message); }
+        }
+        foreach (var proc in new[] { _cover, _target })
+        {
+            if (proc is null) continue;
+            using (proc)
+            {
+                try
                 {
-                    var name = el.GetProperty("name").GetString() ?? "";
-                    if (name.StartsWith("结果")) return name;
+                    if (!proc.HasExited)
+                    {
+                        proc.CloseMainWindow();
+                        if (!proc.WaitForExit(2000))
+                        {
+                            proc.Kill();
+                            if (!proc.WaitForExit(2000)) failures.Add($"夹具 PID {proc.Id} 未退出");
+                        }
+                    }
                 }
+                catch (Exception ex) { failures.Add("夹具清理: " + ex.Message); }
             }
         }
-        catch { }
-        return "";
+        try { Directory.Delete(_scratch, recursive: true); }
+        catch (Exception ex) { failures.Add("合成采集文件清理: " + ex.Message); }
+        Require(failures.Count == 0, string.Join("; ", failures));
+        Record("cleanup", "pass", "仅清理本次会话、自启夹具与临时合成输出");
     }
 
-    private static string ReadCanvas()
-    {
-        var (_, output) = Run("inspect --id " + _session + " --json --max 400");
-        return ResultOk(output).ToString() + "|" + output.Length;
-    }
+    private static Reply Run(params string[] args) => Run(args, beforeLaunch: null);
 
-    private static IntPtr SessionHwnd()
+    private static Reply Run(string[] args, Action? beforeLaunch)
     {
-        var (_, output) = Run($"session state --id {_session} --json");
+        if (_verbose) Console.WriteLine("  > wbcu " + string.Join(' ', args));
+        var info = new ProcessStartInfo(_wbcu)
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
+        };
+        foreach (var arg in args) info.ArgumentList.Add(arg);
+        info.ArgumentList.Add("--json");
+        beforeLaunch?.Invoke();
+        using var proc = Process.Start(info) ?? throw new InvalidOperationException("引擎进程启动失败");
+        using var timeout = new CancellationTokenSource(CommandTimeoutMs);
+        var stdout = proc.StandardOutput.ReadToEndAsync(timeout.Token);
+        var stderr = proc.StandardError.ReadToEndAsync(timeout.Token);
         try
         {
-            var doc = Parse(output);
-            var hex = doc.RootElement.GetProperty("session").GetProperty("hwnd").GetString();
-            return WindowEnumeratorCompat.TryParse(hex, out var h) ? h : IntPtr.Zero;
+            proc.WaitForExitAsync(timeout.Token).GetAwaiter().GetResult();
+            Task.WhenAll(stdout, stderr).WaitAsync(timeout.Token).GetAwaiter().GetResult();
         }
-        catch { return IntPtr.Zero; }
+        catch (OperationCanceledException)
+        {
+            if (!proc.HasExited)
+            {
+                proc.Kill(); // Do not kill grandchildren or a shared process.
+                proc.WaitForExit(2000);
+            }
+            throw new TimeoutException($"{args[0]} 命令超过 {CommandTimeoutMs / 1000}s");
+        }
+        using var doc = JsonDocument.Parse(stdout.GetAwaiter().GetResult());
+        return new Reply(proc.ExitCode, doc.RootElement.Clone());
     }
 
-    private static string ForegroundInfo()
+    private static bool ActionSucceeded(Reply reply) => reply.Ok && True(reply.Json, "delivered")
+        && True(reply.Json, "verified") && Text(Field(reply.Json, "verification"), "result") == "success";
+    private static bool SafetyPreserved(Reply reply) => True(reply.Json, "frontAppPreserved") && True(reply.Json, "physicalCursorPreserved");
+    private static bool CaptureActionIdentity(Reply reply)
     {
-        var fg = GetForegroundWindow();
-        GetWindowThreadProcessId(fg, out var pid);
-        return $"0x{fg.ToInt64():X}/pid{pid}";
+        var data = Field(reply.Json, "data");
+        var window = Field(data, "window");
+        return Text(data, "session") == _session && Text(window, "hwnd") == HwndHex(_hwnd)
+            && Number(window, "pid") == _target!.Id;
     }
 
-    private static (int x, int y, int w, int h) WindowRect()
+    private static (int Button, int Canvas) Counters()
     {
-        var hwnd = SessionHwnd();
-        if (hwnd == IntPtr.Zero) return (0, 0, 0, 0);
-        GetWindowRect(hwnd, out var r);
-        return (r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
+        var match = Regex.Match(ChildText(106), @"^结果: 按钮=([0-9]+) 画布=([0-9]+)$");
+        Require(match.Success, "无法从合成结果控件读取独立计数");
+        return (int.Parse(match.Groups[1].Value), int.Parse(match.Groups[2].Value));
     }
 
-    private static (int x, int y) ClientOrigin()
+    private static IntPtr Child(int id)
     {
-        var hwnd = SessionHwnd();
-        var pt = new POINT { X = 0, Y = 0 };
-        ClientToScreen(hwnd, ref pt);
-        return (pt.X, pt.Y);
+        RequireFixture();
+        var hwnd = GetDlgItem(_hwnd, id);
+        Require(Pid(hwnd) == _target!.Id, $"已失去本次合成控件 HWND ({id})");
+        return hwnd;
     }
 
-    private static void MoveCursor(int x, int y) => SetCursorPos(x, y);
-
-    private static void Add(string name, string status, string detail, object? evidence = null)
+    private static POINT ChildCenter(int id)
     {
-        Results.Add(new CaseResult { Name = name, Status = status, Detail = detail, Evidence = evidence });
+        var rect = Bounds(Child(id));
+        return new POINT { X = (rect.Left + rect.Right) / 2, Y = (rect.Top + rect.Bottom) / 2 };
     }
 
-    private static string Truncate(string s, int n) => s.Length <= n ? s : s.Substring(0, n) + "…";
-
-    private static string FindSibling(string name)
+    private static string ChildText(int id)
     {
-        var dir = AppContext.BaseDirectory;
-        var p = Path.Combine(dir, name);
-        if (File.Exists(p)) return p;
-        var parent = Directory.GetParent(dir)?.Parent?.FullName;
-        return parent == null ? name : Path.Combine(parent, name);
+        var buffer = new StringBuilder(256);
+        Require(SendMessageTimeoutW(Child(id), 0x000D, new IntPtr(buffer.Capacity), buffer, 0x0002, 500, out _) != IntPtr.Zero,
+            $"读取本次合成控件文本超时 ({id})");
+        return buffer.ToString();
     }
+
+    private static (IntPtr Hwnd, int X, int Y) Desktop()
+    {
+        var foreground = GetForegroundWindow();
+        var cursorObserved = GetCursorPos(out var point);
+        Require(foreground != IntPtr.Zero && cursorObserved, "无法观察前台或真实鼠标位置");
+        return (foreground, point.X, point.Y);
+    }
+
+    private static RECT Bounds(IntPtr hwnd)
+    {
+        Require(GetWindowRect(hwnd, out var rect) && rect.Right > rect.Left && rect.Bottom > rect.Top, "无有效窗口矩形");
+        return rect;
+    }
+
+    private static int Pid(IntPtr hwnd) => GetWindowThreadProcessId(hwnd, out var pid) == 0 ? 0 : (int)pid;
+    private static bool OwnsWindow(IntPtr hwnd, int pid, string expectedClass)
+    {
+        if (hwnd == IntPtr.Zero || Pid(hwnd) != pid || !IsWindow(hwnd)) return false;
+        var cls = new StringBuilder(120);
+        return GetClassNameW(hwnd, cls, cls.Capacity) > 0 && cls.ToString() == expectedClass;
+    }
+
+    private static IntPtr FindWindow(int pid, string cls, bool visibleOnly)
+    {
+        IntPtr result = IntPtr.Zero;
+        EnumWindows((hwnd, _) =>
+        {
+            if (!OwnsWindow(hwnd, pid, cls) || (visibleOnly && !IsWindowVisible(hwnd))) return true;
+            result = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        return result;
+    }
+
+    private static bool WaitUntil(Func<bool> test, int ms = 5000)
+    {
+        var clock = Stopwatch.StartNew();
+        do
+        {
+            if (test()) return true;
+            Thread.Sleep(40);
+        } while (clock.ElapsedMilliseconds < ms);
+        return false;
+    }
+
+    private static JsonElement Field(JsonElement json, string name) => json.ValueKind == JsonValueKind.Object
+        && json.TryGetProperty(name, out var value) ? value : default;
+    private static string Text(JsonElement json, string name) => Field(json, name) is { ValueKind: JsonValueKind.String } s ? s.GetString() ?? "" : "";
+    private static int Number(JsonElement json, string name) => Field(json, name) is { ValueKind: JsonValueKind.Number } n && n.TryGetInt32(out var value) ? value : 0;
+    private static bool True(JsonElement json, string name) => Field(json, name).ValueKind == JsonValueKind.True;
+    private static string HwndHex(IntPtr hwnd) => $"0x{hwnd.ToInt64():X}";
+    private static void Require(bool ok, string message) { if (!ok) throw new InvalidOperationException(message); }
 
     private static Dictionary<string, string> ParseArgs(string[] argv)
     {
-        var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < argv.Length; i++)
         {
-            if (!argv[i].StartsWith("--")) continue;
-            var key = argv[i].TrimStart('-');
-            if (i + 1 < argv.Length && !argv[i + 1].StartsWith("--")) d[key] = argv[++i];
-            else d[key] = "true";
+            if (!argv[i].StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException("用法: --wbcu PATH --app PATH --json PATH [--only CASE]");
+            var key = argv[i][2..];
+            values[key] = i + 1 < argv.Length && !argv[i + 1].StartsWith("--", StringComparison.Ordinal) ? argv[++i] : "true";
         }
-        return d;
+        return values;
     }
 
-    /// <summary>
-    /// 把通过的能力写进 gui-verified.json，让 capabilities 从 not_tested 升级为 supported。
-    /// 只写「本次真的 pass 了」的项，skip 一律不写。
-    /// </summary>
-    private static void WriteCapabilityUnlock()
-    {
-        var map = new Dictionary<string, string>();
-        bool Passed(string n) => Results.Any(r => r.Name == n && r.Status == "pass");
-
-        if (Passed("click_uia")) map["uia_semantic_ops"] = "supported";
-        if (Passed("click_background") && Passed("click_occluded")) map["background_click"] = "supported";
-        if (Passed("click_wm_message")) map["custom_drawn_ui"] = "partial";
-        if (Passed("type_background")) map["background_type"] = "supported";
-        if (Passed("ghost_cursor")) map["ghost_cursor"] = "supported";
-        if (Passed("minimized_capture")) map["window_capture"] = "supported";
-        if (Passed("user_concurrency")) map["multi_monitor_dpi"] = map.GetValueOrDefault("multi_monitor_dpi", "not_tested");
-
-        var path = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "wbcu", "gui-verified.json");
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(map, new JsonSerializerOptions { WriteIndented = true }));
-        Console.WriteLine($"已写入本机能力解锁文件：{path}");
-    }
-
-    // ---------------- P/Invoke ----------------
-
-    private const uint SWP_NOZORDER = 0x0004;
-    private const uint SWP_NOACTIVATE = 0x0010;
-    private const uint SWP_SHOWWINDOW = 0x0040;
-    private const int SW_MINIMIZE = 6;
-    private const int SW_RESTORE = 9;
-
-    private delegate bool MonitorEnumProc(IntPtr hMon, IntPtr hdc, ref RECT rect, IntPtr data);
-
+    [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)]
-    private struct RECT { public int Left, Top, Right, Bottom; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct POINT { public int X, Y; }
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
-
-    [DllImport("user32.dll")]
-    private static extern bool ClientToScreen(IntPtr hWnd, ref POINT pt);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
-
-    [DllImport("user32.dll")]
-    private static extern bool ShowWindow(IntPtr hWnd, int cmd);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetCursorPos(int x, int y);
-
-    [DllImport("user32.dll")]
-    private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
-
-    private static class WindowEnumeratorCompat
+    private struct MSG
     {
-        public static bool TryParse(string? s, out IntPtr hwnd)
-        {
-            hwnd = IntPtr.Zero;
-            if (string.IsNullOrWhiteSpace(s)) return false;
-            var t = s.Trim();
-            if (t.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) t = t.Substring(2);
-            if (!long.TryParse(t, System.Globalization.NumberStyles.HexNumber, null, out var v)) return false;
-            hwnd = new IntPtr(v);
-            return true;
-        }
+        public IntPtr Hwnd;
+        public uint Message;
+        public UIntPtr WParam;
+        public IntPtr LParam;
+        public uint Time;
+        public POINT Point;
+        public uint LPrivate;
     }
+
+    private delegate bool WindowCallback(IntPtr hwnd, IntPtr data);
+    private delegate void WinEventCallback(IntPtr hook, uint evt, IntPtr hwnd, int objectId, int childId, uint threadId, uint time);
+
+    [DllImport("kernel32.dll")] private static extern long GetTickCount64();
+    [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module,
+        WinEventCallback callback, uint pid, uint thread, uint flags);
+    [DllImport("user32.dll")] private static extern bool UnhookWinEvent(IntPtr hook);
+    [DllImport("user32.dll")] private static extern bool PeekMessageW(out MSG message, IntPtr hwnd, uint first, uint last, uint remove);
+    [DllImport("user32.dll")] private static extern IntPtr DispatchMessageW(ref MSG message);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(WindowCallback callback, IntPtr data);
+    [DllImport("user32.dll")] private static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetClassNameW(IntPtr hwnd, StringBuilder cls, int capacity);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, IntPtr length, StringBuilder text, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
+    private static extern IntPtr SendMessageTimeoutValue(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam,
+        uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int w, int h, uint flags);
+    [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr hwnd, int cmd);
 }

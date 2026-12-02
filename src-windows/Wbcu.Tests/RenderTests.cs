@@ -178,34 +178,102 @@ public class PngWriterTests
 public class ExperienceTests
 {
     [Fact]
-    public void Key_prefers_package_family()
+    public void Application_key_is_opaque_and_separates_namespaces_and_windows()
     {
-        Assert.Equal("pkg:microsoft.windowscalculator_8wekyb3d8bbwe",
-            AppExperience.KeyOf(@"C:\Windows\System32\calc.exe", "microsoft.windowscalculator_8wekyb3d8bbwe", "ApplicationFrameWindow"));
+        const string exe = @"C:\Users\Private\CustomerX.exe";
+        const string cls = "PrivateWindowClass";
+        var key = AppExperience.KeyOf(exe, "", cls);
+        Assert.True(AppExperience.IsKey(key));
+        Assert.DoesNotContain("Private", key);
+        Assert.Equal(key, AppExperience.KeyOf(exe.ToLowerInvariant(), "", cls.ToLowerInvariant()));
+        Assert.NotEqual(key, AppExperience.KeyOf(exe, "", "other"));
+        Assert.NotEqual(key, AppExperience.KeyOf(exe, "fixture.vendor_abcd", cls));
+        Assert.Equal(AppExperience.KeyOf(exe, "fixture.vendor_abcd", cls),
+                     AppExperience.KeyOf("another path", "fixture.vendor_abcd", cls));
     }
 
     [Fact]
-    public void Key_falls_back_to_exe_and_class()
+    public void Memory_writes_only_structure_and_statistics_and_is_bound_to_build()
     {
-        var k = AppExperience.KeyOf(@"C:\Windows\notepad.exe", "", "Notepad");
-        Assert.Equal(@"exe:c:\windows\notepad.exe|class:notepad", k);
+        var app = AppExperience.KeyOf(@"C:\Users\Private\CustomerX.exe", "", "Fixture");
+        var build = AppExperience.HashKey(app, "1.2.3.4", "old-file");
+        var newBuild = AppExperience.HashKey(app, "1.2.3.4", "new-file");
+        var exp = new AppExperience
+        {
+            Schema = AppExperience.CurrentSchema, AppKey = app, AppVersion = "1.2.3.4", BuildKey = build,
+        };
+        var structure = new ElementMemory { Path = new[] { 0, 1 }, Roles = new[] { 50032, 50033, 50000 } };
+        exp.AddVerified(structure, 2.42);
+        exp.AddVerified(structure, 4.25);
+        var serialized = Json.Serialize(exp);
+        Assert.All(new[] { "executable", "name", "automationId", "lastSeenRect", "lastExpected", "lastObserved", "private" },
+                   field => Assert.DoesNotContain(field, serialized, StringComparison.OrdinalIgnoreCase));
+        var loaded = Assert.IsType<AppExperience>(Json.Deserialize<AppExperience>(serialized));
+        Assert.True(loaded.IsValid(build));
+        Assert.False(loaded.IsValid(newBuild));
+        Assert.Equal(2, loaded.Successes);
+        var element = Assert.Single(loaded.Elements);
+        Assert.Equal(2, element.Successes);
+        Assert.Equal(4.25, element.LastVerifiedMs);
+        Assert.True(element.SameStructure(structure));
+        structure.Path[0] = 99;
+        Assert.Equal(0, exp.Elements[0].Path[0]);
     }
 
     [Fact]
-    public void Element_memory_never_prefers_coordinates()
+    public void Legacy_or_malformed_memory_cannot_be_promoted()
     {
-        var mem = new ElementMemory { Name = "7", ControlType = "Button", LastSeenRect = new double[] { 1, 2, 3, 4 } };
-        var sel = mem.ToSelector();
-        Assert.Equal(SelectorKind.Name, sel.Kind);
-        Assert.DoesNotContain("1", sel.Value);
+        var legacy = Assert.IsType<AppExperience>(Json.Deserialize<AppExperience>(
+            """{"executable":"C:/private/customer.exe","workflows":[{"name":"Private data"}],"appVersion":"1.2.3.4"}"""));
+        Assert.False(legacy.IsValid(AppExperience.HashKey("current build")));
+        var bad = new ElementMemory { Path = new[] { -1 }, Roles = new[] { 50032, 50000 } };
+        Assert.False(bad.HasValidStructure());
+        bad.Path[0] = 0;
+        bad.Roles[1] = 51;
+        Assert.False(bad.HasValidStructure());
+    }
+
+    [Theory]
+    [InlineData("uia_state_matches_expected", VerifyCategory.Success, true, "proven", "equals", true)]
+    [InlineData("uia_value_found_elsewhere", VerifyCategory.Success, true, "proven", "equals", false)]
+    [InlineData("uia_state_matches_expected", VerifyCategory.Success, false, "proven", "equals", false)]
+    [InlineData("uia_state_matches_expected", VerifyCategory.Success, true, "unproven", "equals", false)]
+    [InlineData("uia_state_matches_expected", VerifyCategory.AlreadySatisfied, true, "proven", "equals", false)]
+    [InlineData("uia_state_matches_expected", VerifyCategory.Success, true, "proven", "contains", false)]
+    public void Transition_needs_direct_proven_semantic_evidence(
+        string method, VerifyCategory result, bool delivered, string consumed, string match, bool valid)
+    {
+        var report = new VerifyReport
+        {
+            VerificationMethod = method, Result = result, ClickConsumed = consumed,
+            Precondition = Readout("private old value"), ActualState = Readout("private new value"),
+        };
+        var expected = new StateExpectation { Value = "private new value", Match = match };
+        Assert.Equal(valid, AppExperience.IsVerifiedTransition(report, expected, delivered));
     }
 
     [Fact]
-    public void Element_memory_prefers_automation_id_over_path_and_name()
+    public void Same_state_element_and_new_value_are_required()
     {
-        var mem = new ElementMemory { Name = "7", AutomationId = "num7Button", Path = new[] { 0, 1, 2 } };
-        Assert.Equal(SelectorKind.AutomationId, mem.ToSelector().Kind);
+        var expected = new StateExpectation { Value = "new", Match = "strict" };
+        var report = new VerifyReport
+        {
+            VerificationMethod = "uia_state_matches_expected", Result = VerifyCategory.Success, ClickConsumed = "proven",
+            Precondition = Readout("old"), ActualState = Readout("new"),
+        };
+        Assert.True(AppExperience.IsVerifiedTransition(report, expected, true));
+        report.ActualState.Path = new[] { 0, 2 };
+        Assert.False(AppExperience.IsVerifiedTransition(report, expected, true));
+        report.ActualState = Readout("new");
+        report.ActualState.Identifier = "different-private-id";
+        Assert.False(AppExperience.IsVerifiedTransition(report, expected, true));
+        report.ActualState = Readout("new");
+        report.Precondition = Readout("new");
+        Assert.False(AppExperience.IsVerifiedTransition(report, expected, true));
     }
+
+    private static ElementReadout Readout(string value) =>
+        new() { Found = true, Identifier = "private-id", Role = "Text", Path = new[] { 0, 1 }, Value = value };
 
     [Fact]
     public void Session_record_roundtrips_through_json()

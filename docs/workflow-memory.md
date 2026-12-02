@@ -33,3 +33,33 @@ JSON
 模板保存在 `~/.wbcu/workflows/<name>.json`。可通过绝对路径环境变量 `WBCU_WORKFLOW_DIR` 指定测试目录，其父目录需要存在。同一个存储目录中的工作流串行执行。新模板只在完整验证后发布，已有模板通过原子替换更新。
 
 模板只保存应用标识、版本和构建、步骤的固定操作及验收方法、槽名、成功次数和计时。槽名和工作流名请用通用名称，其中会包含在本地文件名称或内容中。槽值经标准输入进入 Python，再传给本次原生 CLI 子进程。它们会短暂出现在本地子进程参数中，能读取这些参数的进程可以看到。样例使用合成数据。
+
+## Windows 工作流
+
+Windows 使用原生 `wbcu.exe workflow`。工作流对一个已经 attach 的 HWND 执行 UIA Invoke、Select 或 Toggle。学习前用 `identity` 读出当前窗口的应用键、构建键和版本。每步的动作为目标控件提供唯一的 AutomationId，并为同一窗口内的状态控件提供唯一的 AutomationId。运行中按原样核对两个非空状态值。目标构建无法识别、存在同名标识、UIA 控件不支持语义动作或读数偏差时中止。过程不会改用坐标或全局输入。
+
+将 Win32 测试夹具 `wbcu-testapp-win32.exe` 启动到计数为 0 的新窗口，确认 `inspect` 输出中的两个 AutomationId。示例使用普通按钮的 `101` 和结果区的 `106`，以当前系统实际报告的标识为准。
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$env:WBCU_WORKFLOW_SCOPE = 'fixture-acceptance'
+$sid = (wbcu.exe attach --app wbcu-testapp-win32 --no-ghost --new --json | ConvertFrom-Json).data.session.id
+$scope = wbcu.exe workflow identity --id $sid --json | ConvertFrom-Json
+$values = @{
+  button = '101'
+  display = '106'
+  zero = '结果: 按钮=0 画布=0'
+  one = '结果: 按钮=1 画布=0'
+  two = '结果: 按钮=2 画布=0'
+} | ConvertTo-Json -Compress
+
+$values | wbcu.exe workflow learn counts --id $sid --app-key $scope.appKey --build-key $scope.buildKey --version $scope.appVersion --steps 'button,display,zero,one;button,display,one,two' --json
+
+# 重启夹具使计数回到零，取得新会话 ID。
+$sid = (wbcu.exe attach --app wbcu-testapp-win32 --no-ghost --new --json | ConvertFrom-Json).data.session.id
+$values | wbcu.exe workflow replay counts --id $sid --json
+```
+
+`--steps` 以分号分隔各步，依次填写动作标识槽、状态标识槽、前置值槽和后置值槽。槽值由标准输入供给，原生进程直接读取。输出包含 `attemptedStep`、`verifiedSteps`、最近完整运行的 `stepMs` 和 `verifiedRuns`。中途失败会保留已有文件，未确认的动作可能已改变真实窗口。重新执行前，检查窗口状态并恢复起点。
+
+默认模板目录是 `%LOCALAPPDATA%\wbcu\workflow-v1`，只对当前 Windows 用户开放。设置由 1 到 32 个 ASCII 字母、数字或连字符组成的 `WBCU_WORKFLOW_SCOPE` 可隔离验收数据。模板仅保存应用构建键和版本、固定操作、槽名、验证次数与耗时。工作流名和槽名使用通用名称。

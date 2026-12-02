@@ -1,120 +1,100 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Serialization;
+
 namespace Wbcu.Contract;
 
-/// <summary>
-/// 应用操作经验（App Experience Memory）。与 macOS 侧同格式、同语义。
-///
-/// 关键纪律（v0.4.3 起就没变过）：
-///   - 只存**语义稳定**的定位信息：AutomationId / 名称 / 控件类型 / 相对路径。
-///   - HWND、RuntimeId、屏幕绝对坐标都是短命的，只允许出现在 session 或调试输出里，
-///     绝不作为「下次直接用」的定位依据。
-///   - 每次复用前必须**重新验证**目标仍然匹配（名称/类型/位置都没漂），
-///     验证不过就退回实时查找，而不是闭着眼点历史坐标。
-/// </summary>
+/// <summary>Persisted Windows Level 1 memory. UIA names, identifiers and values stay in memory.</summary>
 public sealed class AppExperience
 {
-    public string Platform { get; set; } = Platforms.Windows;
-
-    // ---- 应用身份 ----
-    public string Executable { get; set; } = "";
-    public string AppName { get; set; } = "";
-    public string PackageFamily { get; set; } = "";
+    public const int CurrentSchema = 2;
+    public int Schema { get; set; }
+    public string AppKey { get; set; } = "";
+    public string BuildKey { get; set; } = "";
     public string AppVersion { get; set; } = "";
-    public string WindowClass { get; set; } = "";
-
-    public string UpdatedAt { get; set; } = "";
-    public int Uses { get; set; }
     public int Successes { get; set; }
-    public int Failures { get; set; }
-
-    public List<WorkflowMemory> Workflows { get; set; } = new();
-
-    public WorkflowMemory? FindWorkflow(string name) =>
-        Workflows.FirstOrDefault(w => string.Equals(w.Name, name, StringComparison.OrdinalIgnoreCase));
-
-    /// <summary>经验库的 key：优先 PackageFamily（MSIX 更稳定），退化到 exe 路径 + 窗口类。</summary>
-    public static string KeyOf(string executable, string packageFamily, string windowClass)
-    {
-        var exe = (executable ?? "").ToLowerInvariant();
-        if (!string.IsNullOrEmpty(packageFamily))
-        {
-            return $"pkg:{packageFamily.ToLowerInvariant()}";
-        }
-        return $"exe:{exe}|class:{windowClass}".ToLowerInvariant();
-    }
-}
-
-/// <summary>一条可复用的操作路径（例如「计算器：按 7 → 按 + → 按 8 → 按 = → 读结果」）。</summary>
-public sealed class WorkflowMemory
-{
-    public string Name { get; set; } = "";
-    public string UpdatedAt { get; set; } = "";
-    public int Uses { get; set; }
-    public int Successes { get; set; }
-
-    /// <summary>最近一次的期望值样例，便于下次做「经验是否过期」的粗判。</summary>
-    public string? LastExpected { get; set; }
-    public string? LastObserved { get; set; }
-
     public List<ElementMemory> Elements { get; set; } = new();
-    public TimingMemory? Timings { get; set; }
+
+    // Compatibility for the existing experience list/show formatter.
+    [JsonIgnore] public string AppName => AppKey;
+    [JsonIgnore] public string Executable => "";
+    [JsonIgnore] public int Uses => Successes;
+    [JsonIgnore] public int Failures => 0;
+    [JsonIgnore] public IReadOnlyList<ElementMemory> Workflows => Elements;
+
+    public static string KeyOf(string executable, string packageFamily, string windowClass) =>
+        HashKey(string.IsNullOrEmpty(packageFamily) ? "exe" : "package",
+                string.IsNullOrEmpty(packageFamily) ? executable.ToUpperInvariant() : packageFamily.ToUpperInvariant(),
+                windowClass.ToUpperInvariant());
+
+    public static string HashKey(params string[] parts)
+    {
+        // Prefix component lengths so distinct identifiers cannot form the same input.
+        var input = string.Concat(parts.Select(part => $"{part.Length}:{part}"));
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input))).ToLowerInvariant();
+    }
+
+    public static bool IsKey(string? value) =>
+        value is { Length: 64 } && value.AsSpan().IndexOfAnyExcept("0123456789abcdef") < 0;
+
+    public bool IsValid(string buildKey) =>
+        Schema == CurrentSchema && IsKey(AppKey) && IsKey(BuildKey) && BuildKey == buildKey
+        && Version.TryParse(AppVersion, out var version) && version.ToString() == AppVersion
+        && Successes > 0 && Elements is { Count: > 0 and <= 256 } && Elements.All(element => element?.IsValid() == true);
+
+    public void AddVerified(ElementMemory structure, double milliseconds)
+    {
+        if (!structure.HasValidStructure() || !double.IsFinite(milliseconds) || milliseconds < 0)
+            throw new ArgumentException("Invalid experience evidence.");
+        var existing = Elements.Find(element => element.SameStructure(structure));
+        if (existing == null)
+        {
+            if (Elements.Count >= 256) return;
+            existing = new ElementMemory { Path = structure.Path.ToArray(), Roles = structure.Roles.ToArray() };
+            Elements.Add(existing);
+        }
+
+        if (Successes < int.MaxValue) Successes++;
+        if (existing.Successes < int.MaxValue) existing.Successes++;
+        existing.LastVerifiedMs = Math.Round(milliseconds, 2);
+    }
+
+    public static bool IsVerifiedTransition(VerifyReport report, StateExpectation expected, bool delivered)
+    {
+        if (!delivered || report.Result != VerifyCategory.Success ||
+            report.VerificationMethod != "uia_state_matches_expected" ||
+            report.ClickConsumed != Consumed.Proven ||
+            report.Precondition is not { Found: true } before || report.ActualState is not { Found: true } after ||
+            before.Path.Length == 0 || !before.Path.SequenceEqual(after.Path) || before.Role != after.Role ||
+            before.Identifier.Length == 0 || before.Identifier != after.Identifier ||
+            !HasExactExpectation(expected))
+            return false;
+
+        return !TextNormalize.Matches(before.StateValue, expected.Value!, expected.Match)
+            && TextNormalize.Matches(after.StateValue, expected.Value!, expected.Match);
+    }
+
+    public static bool HasExactExpectation(StateExpectation expected) =>
+        !string.IsNullOrWhiteSpace(expected.Value) &&
+        expected.Match is TextNormalize.Modes.Equals_ or TextNormalize.Modes.Strict;
 }
 
-/// <summary>
-/// 一个元素的记忆。刻意**不含坐标**（坐标只允许作为 lastSeenRect 的调试参考，
-/// 复用前必须用选择器重新命中）。
-/// </summary>
 public sealed class ElementMemory
 {
-    public string Role { get; set; } = "";
-    public string Name { get; set; } = "";
-    public string AutomationId { get; set; } = "";
-    public string ControlType { get; set; } = "";
     public int[] Path { get; set; } = Array.Empty<int>();
+    // The UI Automation control-type range is standard; provider strings never enter the schema.
+    public int[] Roles { get; set; } = Array.Empty<int>();
+    public int Successes { get; set; }
+    public double LastVerifiedMs { get; set; }
 
-    /// <summary>验证成功的执行路径：uia_invoke / uia_toggle / uia_value / wm_message / global_input。</summary>
-    public string PreferredMethod { get; set; } = "";
-    /// <summary>同一控件在不同版本里可能用不同 Pattern，按命中次数降序记录。</summary>
-    public List<string> MethodHistory { get; set; } = new();
+    public bool HasValidStructure() =>
+        Path is { Length: > 0 and <= 16 } && Roles != null && Roles.Length == Path.Length + 1
+        && Path.All(index => index is >= 0 and < 2000) && Roles.All(role => role is >= 50000 and <= 50040);
 
-    public int OkCount { get; set; }
-    public int FailCount { get; set; }
-    public string LastSeenAt { get; set; } = "";
+    public bool IsValid() => HasValidStructure() && Successes > 0 && double.IsFinite(LastVerifiedMs) && LastVerifiedMs >= 0;
 
-    /// <summary>仅供调试的观测矩形（物理像素），不参与定位。</summary>
-    public double[]? LastSeenRect { get; set; }
-
-    public Selector ToSelector()
-    {
-        if (!string.IsNullOrEmpty(AutomationId))
-        {
-            return new Selector { Kind = SelectorKind.AutomationId, Value = AutomationId };
-        }
-        if (Path.Length > 0)
-        {
-            return new Selector { Kind = SelectorKind.Path, PathParts = Path, Value = string.Join(",", Path) };
-        }
-        if (!string.IsNullOrEmpty(Name))
-        {
-            return new Selector { Kind = SelectorKind.Name, Value = Name };
-        }
-        return Selector.None;
-    }
-}
-
-/// <summary>耗时画像。只记真实测量值；没有测量就不写这个对象。</summary>
-public sealed class TimingMemory
-{
-    public double CaptureP50 { get; set; }
-    public double CaptureP95 { get; set; }
-    public double UiaLookupP50 { get; set; }
-    public double UiaLookupP95 { get; set; }
-    public double DispatchP50 { get; set; }
-    public double DispatchP95 { get; set; }
-    public double VerifyP50 { get; set; }
-    public double VerifyP95 { get; set; }
-    public double EndToEndP50 { get; set; }
-    public double EndToEndP95 { get; set; }
-    public int Samples { get; set; }
+    public bool SameStructure(ElementMemory other) =>
+        Path.SequenceEqual(other.Path) && Roles.SequenceEqual(other.Roles);
 }
 
 /// <summary>百分位工具（性能指标统一口径：P50/P95，样本不足时如实返回 0）。</summary>

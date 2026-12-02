@@ -1,7 +1,6 @@
 using System.Diagnostics;
-using System.IO.Pipes;
-using System.Text;
 using System.Text.Json;
+using Wbcu.Windows.Win32;
 
 namespace Wbcu.Windows.Worker;
 
@@ -9,21 +8,19 @@ public sealed record WorkerCapture(
     bool Ok, string Method, int Width, int Height, string? Failure, string[] Warnings,
     string? TargetHwnd = null, int TargetPid = 0, long FrameId = 0,
     string? FrameTimestamp = null, long FrameAgeMs = 0, long CaptureGeneration = 0,
-    string? ContentSize = null, int Dpi = 96, bool IsStale = false);
+    string? ContentSize = null, int Dpi = 96, bool IsStale = false, string? FailureCode = null);
 
 /// <summary>
 /// CLI 侧的 Worker 客户端。
 ///
 /// 行为约定：
 ///   - 每次操作先尝试连上常驻 Worker（超时很短，连不上就当场回落本地执行）。
-///   - 回落是静默的：Worker 没启动、崩了、版本不匹配，都不影响正确性，只影响速度。
-///   - 绝不因为 Worker 不可用而阻塞或报错给调用方。
+///   - 连接前失败允许调用方回落。连接后丢失的回执保留为未知结果，避免重复写文件。
 /// </summary>
 public static class WorkerClient
 {
     /// <summary>按当前用户名隔离管道，避免多用户会话互相串。</summary>
-    public static string PipeName =>
-        "wbcu-worker-" + Environment.UserName.Replace(" ", "_");
+    public static string PipeName => WorkerPipe.Name;
 
     private static readonly object Gate = new();
     private static long _lastStartAttemptMs;
@@ -31,8 +28,8 @@ public static class WorkerClient
     /// <summary>Worker 是否活着（用 ping 探测，2 秒缓存由调用方控制）。</summary>
     public static bool IsAlive(int timeoutMs = 40)
     {
-        var reply = SendRaw(new { op = "ping" }, timeoutMs);
-        return reply != null;
+        using var reply = SendRaw(new { op = "ping" }, timeoutMs, timeoutMs).Reply;
+        return reply is not null && IsOk(reply.RootElement);
     }
 
     /// <summary>确保 Worker 在跑。首次调用会拉起后台进程；后续只是探测。</summary>
@@ -51,43 +48,29 @@ public static class WorkerClient
                 var exe = Environment.ProcessPath;
                 if (string.IsNullOrEmpty(exe)) return false;
 
-                var psi = new ProcessStartInfo
-                {
-                    FileName = exe,
-                    Arguments = $"__worker --pipe \"{PipeName}\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden,
-                    // 必须重定向：否则 worker 继承调用方 stdout/stderr，
-                    // 调用方（PowerShell 管道、GUI 测试、任何 ReadToEnd）会等不到 EOF 而永久挂起。
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    RedirectStandardInput = true,
-                };
-
-                var p = Process.Start(psi);
-                if (p == null) return false;
-
-                // 必须读空：重定向了 stdout/stderr 却不读，worker 一旦输出就会因管道缓冲写满而卡死。
-                // 与 DetachedProcess 同一套约定。
+                using var startup = new Mutex(false, @"Local\wbcu-worker-start-" + PipeName);
+                var acquired = false;
                 try
                 {
-                    p.OutputDataReceived += static (_, _) => { };
-                    p.ErrorDataReceived += static (_, _) => { };
-                    p.BeginOutputReadLine();
-                    p.BeginErrorReadLine();
-                }
-                catch { }
+                    try { acquired = startup.WaitOne(4000); }
+                    catch (AbandonedMutexException) { acquired = true; }
+                    if (!acquired) return IsAlive(timeoutMs);
+                    if (IsAlive(timeoutMs)) return true;
 
-                // 给 Worker 一点启动时间（.NET 冷启动 ~800ms），探测超时放宽到 400ms：
-                // 首次连接要等 JIT 完成，40ms 的探测窗口会一直判定"不在"，然后白白回落到本地执行。
-                var sw = Stopwatch.StartNew();
-                while (sw.ElapsedMilliseconds < 3500)
-                {
-                    if (IsAlive(400)) return true;
-                    Thread.Sleep(80);
+                    if (DetachedProcess.Start("__worker", "--pipe", PipeName) is null) return false;
+
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 3500)
+                    {
+                        if (IsAlive(250)) return true;
+                        Thread.Sleep(50);
+                    }
+                    return false;
                 }
-                return false;
+                finally
+                {
+                    if (acquired) startup.ReleaseMutex();
+                }
             }
             catch
             {
@@ -96,21 +79,31 @@ public static class WorkerClient
         }
     }
 
-    public static WorkerCapture? Capture(IntPtr hwnd, string? outPath, int timeoutMs = 150)
+    public static WorkerCapture? Capture(IntPtr hwnd, string? outPath, int timeoutMs = 150,
+        int? expectedPid = null)
     {
-        var reply = SendRaw(new
+        const int responseMs = 3000;
+        var (reply, connected) = SendRaw(new
         {
             op = "capture",
             hwnd = "0x" + hwnd.ToInt64().ToString("X"),
             @out = outPath,
-        }, timeoutMs);
+            expectedPid,
+            deadlineUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + timeoutMs + responseMs,
+        }, timeoutMs, responseMs);
 
-        if (reply is not { } doc) return null;
+        if (reply is not { } doc)
+            return connected
+                ? new WorkerCapture(false, "worker", 0, 0, "请求已连接，未收到有效回执", [], FailureCode: "worker_request_failed")
+                : null;
 
         try
         {
             var root = doc.RootElement;
-            var ok = root.TryGetProperty("ok", out var okEl) && okEl.GetBoolean();
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("ok", out var verdict)
+                || verdict.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw new JsonException("Invalid worker reply");
+            var ok = verdict.GetBoolean();
             var method = root.TryGetProperty("method", out var m) ? m.GetString() ?? "worker" : "worker";
             var data = root.TryGetProperty("data", out var d) ? d : default;
 
@@ -138,6 +131,15 @@ public static class WorkerClient
             bool Bool(string name) =>
                 data.ValueKind == JsonValueKind.Object && data.TryGetProperty(name, out var e) && e.ValueKind == JsonValueKind.True;
 
+            var failureCode = root.TryGetProperty("errorCode", out var fc) ? fc.GetString() : null;
+            if (ok && !string.IsNullOrEmpty(outPath)
+                && (Str("out") is null || Num("bytes") <= 0 || Str("writeError") is not null))
+            {
+                ok = false;
+                failure = Str("writeError") ?? "Worker 未确认 PNG 已写入";
+                failureCode = "worker_output_failed";
+            }
+
             return new WorkerCapture(
                 ok, method, w, h, failure, warnings.ToArray(),
                 TargetHwnd: Str("targetHwnd"),
@@ -148,7 +150,11 @@ public static class WorkerClient
                 CaptureGeneration: Num("captureGeneration"),
                 ContentSize: Str("contentSize"),
                 Dpi: (int)(Num("dpi") is 0 ? 96 : Num("dpi")),
-                IsStale: Bool("isStale"));
+                IsStale: Bool("isStale"), FailureCode: failureCode);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or JsonException or FormatException)
+        {
+            return new WorkerCapture(false, "worker", 0, 0, "Worker 回执无效", [], FailureCode: "worker_request_failed");
         }
         finally
         {
@@ -158,48 +164,13 @@ public static class WorkerClient
 
     public static bool Shutdown(int timeoutMs = 200)
     {
-        var reply = SendRaw(new { op = "shutdown" }, timeoutMs);
-        return reply != null;
+        using var reply = SendRaw(new { op = "shutdown" }, timeoutMs, 2000).Reply;
+        return reply is not null && IsOk(reply.RootElement);
     }
 
-    /// <summary>发一条命令，拿到 JSON 后由调用方 Dispose。连不上或超时返回 null。</summary>
-    private static JsonDocument? SendRaw(object op, int timeoutMs, int readTimeoutMs = 3000)
-    {
-        NamedPipeClientStream? pipe = null;
-        try
-        {
-            pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.None);
-            pipe.Connect(timeoutMs);
+    private static bool IsOk(JsonElement root) => root.ValueKind == JsonValueKind.Object
+        && root.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True;
 
-            var writer = new StreamWriter(pipe, new UTF8Encoding(false), 8192, leaveOpen: true) { AutoFlush = true };
-            var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 8192, leaveOpen: true);
-
-            writer.WriteLine(JsonSerializer.Serialize(op));
-
-            // 读必须带超时。
-            // v0.6.5 的 150 秒挂死就是这里：ReadLine() 没有超时，worker 一旦卡在
-            // DWM 取帧或 UIA Provider 上，调用方就永久阻塞，超时参数形同虚设。
-            // 现在读放到独立任务里，超时即放弃并 Dispose 管道（后台读会因管道关闭而抛错退出）。
-            var readTask = Task.Run(() =>
-            {
-                try { return reader.ReadLine(); }
-                catch { return null; }
-            });
-
-            if (!readTask.Wait(readTimeoutMs)) return null;
-
-            var line = readTask.Result;
-            if (string.IsNullOrWhiteSpace(line)) return null;
-
-            return JsonDocument.Parse(line);
-        }
-        catch
-        {
-            return null;
-        }
-        finally
-        {
-            try { pipe?.Dispose(); } catch { }
-        }
-    }
+    private static (JsonDocument? Reply, bool Connected) SendRaw(object op, int connectMs, int responseMs) =>
+        WorkerPipe.RequestAsync(PipeName, op, connectMs, responseMs).GetAwaiter().GetResult();
 }

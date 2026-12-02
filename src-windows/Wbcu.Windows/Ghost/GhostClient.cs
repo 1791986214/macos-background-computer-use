@@ -1,167 +1,166 @@
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Text;
-using Wbcu.Contract;
+using System.Text.Json;
 using Wbcu.Windows.Win32;
 
 namespace Wbcu.Windows.Ghost;
 
-/// <summary>
-/// Ghost Cursor 的跨进程协议。
-///
-/// 为什么是独立进程而不是引擎内的一个窗口：
-///   1) 覆盖层要一直活着、独立重绘；跟着 CLI 进程生灭会让它闪烁。
-///   2) 它必须随时能被单独杀掉（`ghost stop`），不能连累正在跑的操作。
-///   3) 覆盖层绝不能参与目标应用的消息循环，也不能有任何被激活的可能。
-///
-/// 协议：命名管道 + 每行一个 JSON。请求 op ∈ move/click/hide/stop/status/bind。
-/// 坐标一律是**目标窗口帧内的相对坐标**，由覆盖层进程换算成屏幕坐标，
-/// 这样目标窗口被移动/缩放时，光标能自己跟上（不需要每次重发坐标）。
-/// </summary>
+/// <summary>Ghost Cursor 的单行 JSON 命名管道协议。</summary>
 public static class GhostClient
 {
-    public static string PipeName(string windowHandle) =>
-        "wbcu-ghost-" + Paths.SafeFileName(windowHandle);
+    private const string SessionPipePrefix = "wbcu-ghost-session-";
+    private static readonly UTF8Encoding Utf8 = new(false);
 
-    public static string PidFile(string pipeName) =>
-        Path.Combine(Paths.Root, pipeName + ".pid");
+    public static string PipeName(string sessionId) => SessionPipePrefix + sessionId;
 
-    public sealed class Reply
+    internal static string DaemonMutexName(string pipeName) => @"Local\" + pipeName + "-daemon";
+
+    internal static bool TryAcquire(Mutex mutex, int timeoutMs)
     {
-        public bool Ok { get; set; }
-        public string Raw { get; set; } = "";
-        public string Error { get; set; } = "";
+        try { return mutex.WaitOne(timeoutMs); }
+        catch (AbandonedMutexException) { return true; }
     }
 
-    public static Reply Send(string pipeName, object op, int timeoutMs = 900)
+    internal static bool IsPipeName(string value) => value.StartsWith("wbcu-ghost-", StringComparison.Ordinal)
+        && value.Length is > 11 and <= 128
+        && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+
+    public sealed record Reply(bool Ok, bool Connected, bool OwnerVerified = false, string Raw = "", string Error = "");
+
+    public static Reply Send(string pipeName, string? sessionId, string op, int timeoutMs = 900,
+        int? x = null, int? y = null) =>
+        SendAsync(pipeName, sessionId, op, timeoutMs, x, y).GetAwaiter().GetResult();
+
+    private static async Task<Reply> SendAsync(string pipeName, string? sessionId, string op,
+        int timeoutMs, int? x, int? y)
     {
+        if (!IsPipeName(pipeName)) return new(false, false, Error: "无效的覆盖层管道名");
+        var connected = false;
+        var ownerVerified = false;
         try
         {
-            using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.None);
-            pipe.Connect(timeoutMs);
+            using var timeout = new CancellationTokenSource(timeoutMs);
+            using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            await pipe.ConnectAsync(timeout.Token).ConfigureAwait(false);
+            connected = true;
+            using var reader = new StreamReader(pipe, Utf8, false, 4096, leaveOpen: true);
 
-            using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true };
-            using var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, leaveOpen: true);
+            // 先确认同一条连接的服务端身份。旧 daemon 会无条件接受 stop/move 等命令。
+            var status = await Exchange(new { op = "status" }).ConfigureAwait(false);
+            var owner = status.GetProperty("sessionId").GetString();
+            if (status.GetProperty("ok").ValueKind != JsonValueKind.True || !Paths.IsSessionId(owner)
+                || (sessionId != null && owner != sessionId) || PipeName(owner!) != pipeName)
+            {
+                return new(false, true, Error: "无法确认覆盖层的会话所有者");
+            }
+            ownerVerified = true;
+            if (op == "status") return new(true, true, true, status.GetRawText());
 
-            writer.WriteLine(Json.Serialize(op));
-            var line = reader.ReadLine() ?? "";
-            if (line.Length == 0) return new Reply { Ok = false, Error = "空响应" };
+            var response = await Exchange(new { op, sessionId = owner, x, y }).ConfigureAwait(false);
+            return response.GetProperty("ok").ValueKind == JsonValueKind.True
+                ? new(true, true, true, response.GetRawText())
+                : new(false, true, true, response.GetRawText(), "覆盖层拒绝请求");
 
-            var doc = System.Text.Json.JsonDocument.Parse(line);
-            var ok = doc.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean();
-            return new Reply { Ok = ok, Raw = line };
+            async Task<JsonElement> Exchange(object request)
+            {
+                await WriteLineAsync(pipe, request, timeout.Token).ConfigureAwait(false);
+                var line = await reader.ReadLineAsync(timeout.Token).ConfigureAwait(false);
+                using var doc = JsonDocument.Parse(line ?? throw new IOException("覆盖层关闭连接"));
+                return doc.RootElement.Clone();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return new(false, connected, ownerVerified, Error: "覆盖层请求超时");
+        }
+        catch (KeyNotFoundException) when (connected && !ownerVerified)
+        {
+            return new(false, true, Error: "无法确认覆盖层的会话所有者");
         }
         catch (Exception ex)
         {
-            return new Reply { Ok = false, Error = ex.GetType().Name + ": " + ex.Message };
+            return new(false, connected, ownerVerified, Error: ex.GetType().Name + ": " + ex.Message);
         }
     }
 
-    public static bool IsAlive(string pipeName)
-    {
-        var r = Send(pipeName, new { op = "status" }, 400);
-        return r.Ok;
-    }
+    internal static ValueTask WriteLineAsync(PipeStream pipe, object message, CancellationToken ct) =>
+        pipe.WriteAsync(Utf8.GetBytes(JsonSerializer.Serialize(message) + "\n"), ct);
 
-    public static int? PidOf(string pipeName)
-    {
-        var f = PidFile(pipeName);
-        if (!File.Exists(f)) return null;
-        return int.TryParse(File.ReadAllText(f).Trim(), out var pid) ? pid : null;
-    }
+    public static bool IsAlive(string pipeName, string sessionId) =>
+        Send(pipeName, sessionId, "status", 400).Ok;
 
-    /// <summary>启动覆盖层进程（与本进程同目录的 wbcu.exe ghost __daemon）。</summary>
     public static int? Start(string pipeName, string windowHandle, string sessionId)
     {
-        var exe = Environment.ProcessPath;
-        if (string.IsNullOrEmpty(exe)) return null;
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = exe,
-            Arguments = $"ghost __daemon --pipe \"{pipeName}\" --hwnd {windowHandle} --session {sessionId}",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WindowStyle = ProcessWindowStyle.Hidden,
-            // 必须重定向：否则守护进程继承调用方的 stdout/stderr 句柄，
-            // 调用方（PowerShell 管道、GUI 测试、任何 ReadToEnd）会等不到 EOF 而永久挂起。
-            // 真机回执里「不带 --no-ghost 就卡死」就是这一条。
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            RedirectStandardInput = true,
-        };
-
-        return DetachedProcess.Start(psi);
+        if (!Paths.IsSessionId(sessionId) || pipeName != PipeName(sessionId)) return null;
+        return DetachedProcess.Start("ghost", "__daemon", "--pipe", pipeName, "--hwnd", windowHandle, "--session", sessionId);
     }
 
-    /// <summary>优雅关闭 → 等 → 强杀 → 复核。绝不"报告已停止但进程还在"。</summary>
-    public static (bool Stopped, string Detail) Stop(string pipeName)
+    /// <summary>只向已确认所有者的覆盖层发停止请求，以进程持有的互斥体确认退出。</summary>
+    public static (bool Stopped, string Detail) Stop(string pipeName, string? sessionId = null)
     {
-        var pid = PidOf(pipeName);
+        if (!IsPipeName(pipeName) || (sessionId != null && !Paths.IsSessionId(sessionId)))
+            return (false, "覆盖层身份无效");
 
-        Send(pipeName, new { op = "stop" }, 600);
-
-        for (var i = 0; i < 15; i++)
+        var reply = Send(pipeName, sessionId, "stop", 600);
+        if (!pipeName.StartsWith(SessionPipePrefix, StringComparison.Ordinal))
         {
-            if (pid == null || !ProcessAlive(pid.Value)) break;
-            Thread.Sleep(100);
+            // 旧版没有可验证的会话所有者。只有能确认旧 PID 已退出时才清理记录。
+            return !reply.Connected && LegacyProcessGone(pipeName)
+                ? (true, "旧版覆盖层未运行")
+                : (false, "无法确认旧版覆盖层的会话所有者或退出状态");
         }
 
-        if (pid != null && ProcessAlive(pid.Value))
+        var owner = pipeName[SessionPipePrefix.Length..];
+        if (!Paths.IsSessionId(owner) || (sessionId != null && owner != sessionId))
+            return (false, "覆盖层属于其它会话");
+
+        try
         {
-            try { Process.GetProcessById(pid.Value).Kill(); } catch { }
-            Thread.Sleep(200);
+            if (reply.Connected && !reply.OwnerVerified) return (false, reply.Error);
+            if (!Mutex.TryOpenExisting(DaemonMutexName(pipeName), out var mutex))
+                return (true, "覆盖层已退出");
+
+            using (mutex)
+            {
+                if (!TryAcquire(mutex, reply.OwnerVerified ? 1500 : 0))
+                    return (false, "覆盖层未在等待时间内退出：" + (reply.Ok ? "已收到停止请求" : reply.Error));
+                mutex.ReleaseMutex();
+                return (true, "覆盖层已退出");
+            }
         }
-
-        var stillAlive = pid != null && ProcessAlive(pid.Value);
-        try { if (File.Exists(PidFile(pipeName))) File.Delete(PidFile(pipeName)); } catch { }
-
-        return (!stillAlive,
-                stillAlive ? $"覆盖层进程 {pid} 仍在运行（强杀失败）" : "覆盖层已退出");
+        catch (Exception ex)
+        {
+            return (false, "无法确认覆盖层已退出：" + ex.Message);
+        }
     }
 
-    private static bool ProcessAlive(int pid)
+    private static bool LegacyProcessGone(string pipeName)
     {
         try
         {
-            using var p = Process.GetProcessById(pid);
-            return !p.HasExited;
+            var path = Path.Combine(Paths.Root, pipeName + ".pid");
+            if (!int.TryParse(File.ReadAllText(path), out var pid) || pid <= 0) return false;
+            using var process = Process.GetProcessById(pid);
+            return process.HasExited;
         }
-        catch
-        {
-            return false;
-        }
+        catch (FileNotFoundException) { return true; }
+        catch (ArgumentException) { return true; }
+        catch { return false; }
     }
 
-    /// <summary>查询覆盖层当前几何信息（调试用：确认它到底在屏幕哪儿、是否被遮挡）。</summary>
-    public static Dictionary<string, object?> Status(string pipeName)
+    public static Dictionary<string, object?> Status(string pipeName, string? sessionId)
     {
-        var r = Send(pipeName, new { op = "status" });
-        var dict = new Dictionary<string, object?>
-        {
-            ["alive"] = r.Ok,
-            ["pipe"] = pipeName,
-        };
-        if (!r.Ok) dict["error"] = r.Error;
+        var reply = Send(pipeName, sessionId, "status");
+        var status = new Dictionary<string, object?> { ["alive"] = reply.Ok, ["pipe"] = pipeName };
+        if (!reply.Ok) status["error"] = reply.Error;
         else
         {
-            try
-            {
-                using var doc = System.Text.Json.JsonDocument.Parse(r.Raw);
-                foreach (var prop in doc.RootElement.EnumerateObject())
-                {
-                    dict[prop.Name] = prop.Value.ValueKind switch
-                    {
-                        System.Text.Json.JsonValueKind.Number => prop.Value.GetDouble(),
-                        System.Text.Json.JsonValueKind.True => true,
-                        System.Text.Json.JsonValueKind.False => false,
-                        System.Text.Json.JsonValueKind.Null => null,
-                        _ => prop.Value.ToString(),
-                    };
-                }
-            }
-            catch { }
+            using var doc = JsonDocument.Parse(reply.Raw);
+            foreach (var property in doc.RootElement.EnumerateObject())
+                status[property.Name] = property.Value.Clone();
         }
-        return dict;
+        return status;
     }
 }

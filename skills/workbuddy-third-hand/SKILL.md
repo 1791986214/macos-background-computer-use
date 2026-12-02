@@ -139,6 +139,10 @@ wbcu session start --app <bundleId> --json   # ④ 建会话
 
 ### Windows
 
+当前候选应同时核对 `wbcu.exe version`、`wbcuf.exe version` 和已安装
+`SKILL.md` 的 `version:`，三者均为 `0.6.8`。用安装目录的完整路径可确认实际调用的版本。
+Windows 交付和 Restricted 环境的交互式安装方式见 `docs/windows-installation.md`。
+
 ```powershell
 wbcu.exe capabilities --json                 # ① 能力矩阵（含 not_tested 的诚实标注）
 wbcu.exe apps --json                         # ② 运行中的应用（pid / 窗口数 / 是否前台）
@@ -216,6 +220,22 @@ wbcu.exe click --id $sid --x 12 --y 40 --coord-space client --json
 
 wbcu.exe session end --id $sid
 ```
+
+### Windows 控件经验与工作流（0.6.8 候选）
+
+`wbcu.exe experience list --json` 查看控件结构经验。用明确的 `--automationid`、
+`--state automationid:<ID>` 和 `--expect` 验证一次控件操作。回执的经验命中以本次
+UIA 动作和读值验证为准。
+
+```powershell
+$build = wbcu.exe workflow identity --id $sid --json | ConvertFrom-Json
+# $slotJson 是调用者提供的 JSON 对象。
+$slotJson | wbcu.exe workflow learn counts --id $sid --app-key $build.appKey --build-key $build.buildKey --version $build.appVersion --steps 'button,display,zero,one;button,display,one,two' --json
+$slotJson | wbcu.exe workflow replay counts --id $sid --json
+```
+
+学习和重放均会执行操作。先确认会话、应用构建和窗口起始状态。工作流模板只保存槽名和
+验收元数据，调用时从标准输入提供 AutomationId 和前后值。详见 `docs/workflow-memory.md`。
 
 ### 截图与遮挡（v0.6.3）
 

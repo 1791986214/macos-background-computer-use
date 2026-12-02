@@ -1,48 +1,57 @@
-using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Wbcu.Windows.Win32;
 
-/// <summary>
-/// 启动「不继承调用方标准流」的后台进程（ghost / trace 守护进程用）。
-///
-/// 为什么必须这么做：Windows 上子进程默认继承父进程的 stdout 句柄。
-/// 守护进程不退出，句柄就一直开着，调用方用管道读取时永远等不到 EOF ——
-/// 表现为「命令明明执行完了，PowerShell / GUI 测试却卡死」。
-/// 真机回执（2026-11-17，Windows 10 19045）里「不带 --no-ghost 就永久挂起」就是这一条。
-///
-/// 做法：三重定向 + 后台把输出读空（防止子进程写满管道缓冲后阻塞）+ 关闭 stdin。
-/// </summary>
+/// <summary>Start an engine-owned helper without retaining the caller's redirected pipe handles.</summary>
 internal static class DetachedProcess
 {
-    public static int? Start(ProcessStartInfo psi)
+    // Only our own executable and the internal helper entry points can be launched here.
+    internal static int? Start(params string[] arguments)
     {
-        psi.UseShellExecute = false;
-        psi.CreateNoWindow = true;
-        psi.RedirectStandardOutput = true;
-        psi.RedirectStandardError = true;
-        psi.RedirectStandardInput = true;
-
-        var p = Process.Start(psi);
-        if (p == null) return null;
-
-        var pid = p.Id;
-
-        try { p.StandardInput.Close(); } catch { }
-
-        // 事件挂上就必须读到底，否则管道缓冲填满后子进程会卡在写操作上
-        try
-        {
-            p.OutputDataReceived += static (_, _) => { };
-            p.ErrorDataReceived += static (_, _) => { };
-            p.BeginOutputReadLine();
-            p.BeginErrorReadLine();
-        }
-        catch
-        {
-            // 读不了也不让启动失败：最坏情况是守护进程自己阻塞，但它不再影响调用方
-        }
-
-        // 刻意不 Dispose / 不 WaitForExit：守护进程是长跑进程，生命周期由它自己决定
-        return pid;
+        var executable = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(executable) || arguments.Length < 2 ||
+            arguments[0] is not ("__worker" or "ghost" or "trace")) return null;
+        // All helper arguments are fixed tokens or validated IDs. No shell parses this command line.
+        if (arguments.Any(value => value.Length == 0 || value.Any(ch =>
+            !char.IsLetterOrDigit(ch) && ch is not ('-' or '_' or '.')))) return null;
+        var command = new StringBuilder().Append('"').Append(executable).Append('"');
+        if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            command.Append(" \"").Append(typeof(DetachedProcess).Assembly.Location).Append('"');
+        foreach (var argument in arguments) command.Append(' ').Append(argument);
+        var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>() };
+        const uint createNoWindow = 0x08000000;
+        if (!CreateProcessW(executable, command, IntPtr.Zero, IntPtr.Zero, false, createNoWindow,
+                IntPtr.Zero, null, ref startup, out var process)) return null;
+        CloseHandle(process.Thread);
+        CloseHandle(process.Process);
+        return process.ProcessId;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StartupInfo
+    {
+        public int Size;
+        public IntPtr Reserved, Desktop, Title;
+        public uint X, Y, Width, Height, XChars, YChars, Fill, Flags;
+        public ushort Show, ReservedLength;
+        public IntPtr ReservedBytes, StandardInput, StandardOutput, StandardError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInfo
+    {
+        public IntPtr Process, Thread;
+        public int ProcessId, ThreadId;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateProcessW(string application, StringBuilder command,
+        IntPtr processSecurity, IntPtr threadSecurity, [MarshalAs(UnmanagedType.Bool)] bool inheritHandles,
+        uint flags, IntPtr environment, string? directory, ref StartupInfo startup, out ProcessInfo process);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
 }

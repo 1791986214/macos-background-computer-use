@@ -345,10 +345,30 @@ public static class UiaResolver
             }
             catch (Exception ex)
             {
-                return (false, "none", "UIA 动作抛异常：" + ex.GetType().Name + " " + ex.Message,
+                return (false, "uia_unconfirmed", "UIA 动作抛异常：" + ex.GetType().Name + " " + ex.Message,
                         (double)(Environment.TickCount64 - t0));
             }
         });
+    }
+
+    internal static IntPtr ResolveUniqueNativeButton(IntPtr window, Selector selector, uint pid, int[]? verifiedPath)
+    {
+        if (selector is not { Kind: SelectorKind.AutomationId, Nth: 0, Contains: false, Value.Length: > 0 })
+            return IntPtr.Zero;
+        return UiaThread.Instance.Run(uia =>
+        {
+            var root = uia.ElementFromHandle(window);
+            if (root == null) return IntPtr.Zero;
+            var condition = uia.CreatePropertyCondition(UiaIds.AutomationIdProperty, selector.Value);
+            var matches = root.FindAll(TreeScope.TreeScope_Descendants, condition);
+            if (matches == null || matches.Length != 1) return IntPtr.Zero;
+            var element = matches.GetElement(0);
+            if (verifiedPath != null && (ByPath(uia, root, verifiedPath) is not { } cached ||
+                uia.CompareElements(cached, element) == 0)) return IntPtr.Zero;
+            return element.CurrentProcessId == pid && element.CurrentAutomationId == selector.Value &&
+                element.CurrentControlType == 50000 && element.CurrentIsEnabled != 0
+                ? element.CurrentNativeWindowHandle : IntPtr.Zero;
+        }, timeoutMs: 1500);
     }
 
     /// <summary>

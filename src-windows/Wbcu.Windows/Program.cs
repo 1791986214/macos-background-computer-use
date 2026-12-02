@@ -27,10 +27,10 @@ internal static class Program
         var ctx = new Ctx(Args.Parse(argv.Skip(1).ToList()));
 
         // 后台守护进程不记命令标记（否则追踪器会把它自己算成「抢前台的人」）
-        var isDaemon = argv.Length > 1 && (argv[1] == "__daemon" || argv[1] == "__worker");
+        var isDaemon = cmd == "__worker" || (argv.Length > 1 && argv[1] == "__daemon");
         if (!isDaemon && cmd != "trace" && cmd != "version" && cmd != "selftest")
         {
-            Trace.ActivationTrace.MarkStart(cmd + (argv.Length > 1 ? " " + argv[1] : ""));
+            Trace.ActivationTrace.MarkStart(cmd + (argv.Length > 1 && cmd != "workflow" ? " " + argv[1] : ""));
         }
 
         try
@@ -59,6 +59,7 @@ internal static class Program
                 "__worker" => Commands.Commands.WorkerCmd(ctx),
                 "trace" => Commands.Commands.TraceCmd(ctx),
                 "experience" => Commands.Commands.ExperienceCmd(ctx),
+                "workflow" => Experience.WorkflowCommand.Run(ctx),
                 "perf" => Commands.Commands.PerfCmd(ctx),
                 _ => Unknown(cmd, ctx),
             };
@@ -119,6 +120,9 @@ internal static class Program
           wbcu selftest [--json]        纯逻辑自检（不需要交互桌面）
           wbcu perf stats|reset         实测延迟 P50/P95
           wbcu experience list|show|clear
+          wbcu workflow identity --id SID
+          wbcu workflow learn NAME --id SID --app-key KEY --build-key KEY --version VERSION --steps SLOTS
+          wbcu workflow replay NAME --id SID        # learn/replay 从标准输入读取槽值 JSON
           wbcu trace start|stop|report  前台激活归因
 
         退出码

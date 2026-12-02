@@ -16,3 +16,6 @@
 | 右键、滚轮、拖拽与输入并发 | 两个合成 AppKit 程序的 11 项检查通过。完全遮挡时右键事件命中原点位，滚动位置 400→280，拖拽落点 (185,250)。前台夹具收到全部 40 个合成按键，19 个处于后台右键的观测区间；真实指针保持，测试结束后前台恢复。 |
 
 重复运行使用 `tests/run-all.sh unit`、`tests/regression/mac-bound-workflow.py`、`tests/regression/ghost-cleanup.sh` 和 `tests/harness/benchmark_textutil.py --repetitions 100`。真实员工用自己的鼠标键盘并发操作，需要独立的真人在场验收。公共发布状态以对应 GitHub Release 为准。
+
+
+Mac 上的企业微信 5.0.13 单聊可定向滚动，实测消息行移动 144 点且联系人列表不动。也可对消息滚动条精确设定位置并读回，恢复最新后再继续接收回复。上下文菜单仍欠独立的可见回执。Mac 的办公 GUI 和 textutil 按同一份合成 RTF 精确读回，分别用 1309 ms 和 501 ms，各一次。WorkBuddy 的独立网页测试实际走 agent-browser 0.27.0，网页计数证实仅一次点击；测试代理曾执行 close --all，当时记录的会话列表和关闭输出只包含该次合成会话。

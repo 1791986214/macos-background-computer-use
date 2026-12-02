@@ -6,7 +6,7 @@
 
 WorkBuddy 的第三只手 —— 持续感知、精准操作、后台执行、经验学习。
 
-<sub>macOS v0.6.8 · Windows 引擎见下方验收表　│　Native desktop automation for agents</sub>
+<sub>macOS v0.6.8 · Windows v0.6.8　│　Native desktop automation for agents</sub>
 
 </div>
 
@@ -74,7 +74,7 @@ Continuous learning.</sub>
 
 - **已实现** —— UI Automation、WGC、Session、Experience、Verifier、Persistent Worker、Lightweight Client（`wbcuf`）。
   - UI Automation 已在 Windows 10 19045 真机验证：记事本后台写入 `success`（`uia_setvalue`，0.95），读回一致，`frontAppPreserved` 与 `physicalCursorPreserved` 均为 `true`。
-  - WGC（Windows Graphics Capture）已通过真机验收矩阵：完全可见 / 部分遮挡 / 四周外扩完全遮挡 / 连续切前台 / 移动 / 缩放 / 最小化，用「同一场景连续两帧不同」判定是否为实时画面。
+  - WGC 的真机检查同时核对目标窗口、帧号、时间与合成画布颜色。历史报告仅比较两帧差异的项目保留为历史观察。[Windows 实测范围](docs/windows-0.6.8-acceptance.md)
   - 常驻 Worker 经 Named Pipe（`CurrentUserOnly`）复用 WGC 会话与帧池；轻量客户端 `wbcuf` 只做参数解析 + IPC + JSON，冷启动从 788–819 ms 降到 293–341 ms（IPC 8 ms），Worker 不在时退出码 2、自动回退 `wbcu`。
   - 每张截图都带帧身份（`targetHwnd` / `frameId` / `frameAgeMs` / `isStale` 等），PrintWindow 兜底会强制标记 `isStale`。
 - **实验性** —— Ghost Cursor。渲染与窗口属性已核对，DWM 合成观感待验收。
@@ -111,7 +111,7 @@ macOS 侧不拆分轻量客户端与常驻进程：引擎随命令启动，覆�
 | 项目 | 版本 | 说明 |
 |---|---|---|
 | 上一版可下载预发布包 | `v0.6.6-rc1`（引擎 0.6.5） | 下面的 npm / PowerShell 命令装的就是它 |
-| npm 安装包 | `workbuddy-third-hand@0.6.6` | 与引擎同版本，不再错位 |
+| npm 安装包 | `workbuddy-third-hand@0.6.6` | 历史包装器，当前源码候选见下行 |
 | Mac 源码与实机验收 | `0.6.8` | 目标窗口、光标及两层本地记忆已在合成控件实测。[查看验收](docs/mac-0.6.8-acceptance.md) |
 
 `wbcu version` 显示引擎版本，与 npm 包版本不必然相同 —— 这两个号不用对齐。
@@ -126,7 +126,7 @@ wbcu doctor
 **PowerShell（Windows，未装 Node）**
 
 ```powershell
-powershell -ExecutionPolicy Bypass -Command "irm https://github.com/1791986214/macos-background-computer-use/releases/download/v0.6.6-rc1/install-windows.ps1 | iex"
+Get-Help Expand-Archive  # 本地候选包的逐项命令见 docs/windows-installation.md
 ```
 
 **macOS 源码安装**

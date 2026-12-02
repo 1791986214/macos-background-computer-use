@@ -28,4 +28,8 @@
     <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
   </PropertyGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Wbcu.Windows\Worker\WorkerPipe.cs" Link="WorkerPipe.cs" />
+  </ItemGroup>
+
 </Project>

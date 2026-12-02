@@ -2,6 +2,8 @@
 
 ## [Unreleased] 0.6.8
 
+Windows 新增可复用的控件和工作流记忆，Worker 按用户/会话隔离，轻量客户端与引擎一起交付。修复守护进程保留父进程管道、UIA 默认自动聚焦以及合法提前帧被丢弃的问题。剩余焦点兼容边界和实机计数见 [Windows 验收](docs/windows-0.6.8-acceptance.md)。
+
 - macOS 会话绑定 PID 和窗口，显式 `session rebind --id ... --window ...` 才会改绑。后台输入按窗口查找与验证结果；无法确认消费的 AXPress 不再重试。
 - 本机元素经验仅保存经同窗口状态转变确认的结构。工作流记忆支持参数槽与逐步前后条件，办公 Harness 通过 textutil 回读输出。
 - Ghost 协议 v2 识别动作和会话所有者。MCP 断连只清理自己建立的会话。实机证据见 [Mac 验收](docs/mac-0.6.8-acceptance.md)。

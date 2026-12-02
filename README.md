@@ -123,17 +123,15 @@ npm i -g https://github.com/1791986214/macos-background-computer-use/releases/do
 wbcu doctor
 ```
 
-**PowerShell（Windows，未装 Node）**
+**Windows 本地候选包**
 
-```powershell
-Get-Help Expand-Archive  # 本地候选包的逐项命令见 docs/windows-installation.md
-```
+先校验 ZIP 的 SHA-256，再安装用户级引擎和技能。受限 PowerShell 环境可直接解包并运行已校验的程序。[Windows 安装与验证](docs/windows-installation.md)
 
 **macOS 源码安装**
 
 ```bash
 git clone https://github.com/1791986214/macos-background-computer-use.git
-cd macos-background-computer-use && ./scripts/install.sh --skill
+cd macos-background-computer-use && ./scripts/build.sh && ./scripts/install.sh --skill
 ```
 
 **最小工作流**

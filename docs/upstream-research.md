@@ -43,3 +43,18 @@ This is a source and test inventory, not a design recommendation. All repository
 | Apple AppKit `NSWindow.StyleMask.nonactivatingPanel` and `NSPanel.becomesKeyOnlyIfNeeded` | Apple describes a nonactivating panel as an `NSPanel` subclass that does not activate its owning app. `becomesKeyOnlyIfNeeded` governs when a panel becomes key; for a nonactivating panel, the hit view must request key status. | Official API documentation, not a test suite. | API documentation explains the contract, not every app lifecycle/focus edge case. | [Apple: nonactivatingPanel](https://developer.apple.com/documentation/appkit/nswindow/stylemask-swift.struct/nonactivatingpanel) · [Apple: becomesKeyOnlyIfNeeded](https://developer.apple.com/documentation/appkit/nspanel/becomeskeyonlyifneeded) |
 | Chromium Remote Desktop `PrivacyOverlayWin` (`privacy_overlay_win.cc`) | Independent open-source Win32 implementation brings a privacy overlay to topmost/show state using `SetWindowPos` with `SWP_NOACTIVATE` among its flags. This is a close mechanism-level analogue for a visible overlay that should not activate. | Source implementation; no specific test assertion inspected here. | Chromium's overlay purpose and surrounding lifecycle differ; an API call alone does not establish identical input, focus, or z-order policy. | [Chromium source](https://chromium.googlesource.com/chromium/src/+/HEAD/remoting/host/privacy_overlay_win.cc) |
 
+
+## Third Hand 0.6.8 的采用决定
+
+| 能力 | 上游源码与测试揭示的做法 | Third Hand 的落地与验证 |
+|---|---|---|
+| 发现接口 | LibreOffice 后端按系统和应用安装位置找真正的转换程序；CLI-Hub 的索引只说明有适配器。 | 本机 discover 先报告可执行文件的实际路径，macOS 文档转换通过已安装的 textutil 回读。索引或已安装路径不能证明 WorkBuddy 当前暴露了对应工具。 |
+| 结构化命令 | 各 Harness 用显式动作、参数和 JSON 输出包装软件接口。 | 办公转换、桌面会话与浏览器各自保留原有入口。文字转换校验输出正文，窗口动作另外报告投递和目标状态。 |
+| 减少识别和点击 | 可复用后端时，单个命令即可得到有业务意义的输出。 | 纯文本提取可走办公 Harness。Mac 实机用同一份合成 RTF 分别经 TextEdit 和 textutil 读回相同文字，两路都无需截图。 |
+| 保持会话 | 浏览器 Harness 的 REPL 保存交互上下文，后台代理可以复用连接。 | Windows 保留 .NET/WinRT 引擎与窗口捕获流，轻量客户端可在同一条管道连续测量。不同窗口和不同连接各自设定等待上限。 |
+| 复用状态 | LibreOffice 的项目快照服务于项目编辑，可包含文档本身。 | 跨任务记忆只存经读回证明的结构、版本、计数和耗时。工作流的业务参数由调用者在运行时提供；实际模板不会保存值。 |
+| Refine | 先梳理已覆盖能力和真实失败，再选择有价值的改动。 | 普通任务只积累经验，维护期再改源与回归。实际 WorkBuddy 新任务暴露经验计数未写回，修复后由真实夹具和落盘计数双重验证。 |
+| 校验应用结果 | 区分软件真实导出与只检查生成文件结构；浏览器部分 E2E 并未覆盖所有真实浏览器操作。 | PNG 文件存在、控件 API 返回成功或预期值出现在其他窗口都不足以验收；另查合成状态、目标 PID/窗口、颜色或真实回调。 |
+| 持续发布 | 生成的技能文档与测试规划可维持接口一致，但规范本身不是一次实际通过记录。 | 安装时比较引擎、技能、客户端和覆盖层，现场运行用 PASS/FAIL/跳过明确分类，主分支版本与候选包分列。 |
+
+上游浏览器适配器的后端协议、通用项目序列化和按命令重启 MCP 的做法均未引入 Third Hand。既有 WorkBuddy 浏览器能力继续执行网页操作。上游采用 Apache-2.0，本次复用了设计思路，本仓库没有引入整套上游代码。[Harness 设计](https://github.com/HKUDS/CLI-Anything/blob/34f519533bc175d2fe287ab8316b0dd99bb9cc43/cli-anything-plugin/HARNESS.md) · [LibreOffice 后端](https://github.com/HKUDS/CLI-Anything/blob/34f519533bc175d2fe287ab8316b0dd99bb9cc43/libreoffice/agent-harness/cli_anything/libreoffice/utils/lo_backend.py) · [Refine](https://github.com/HKUDS/CLI-Anything/blob/34f519533bc175d2fe287ab8316b0dd99bb9cc43/cli-anything-plugin/commands/refine.md) · [Validate](https://github.com/HKUDS/CLI-Anything/blob/34f519533bc175d2fe287ab8316b0dd99bb9cc43/cli-anything-plugin/commands/validate.md)

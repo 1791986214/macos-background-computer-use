@@ -423,8 +423,80 @@ func cmdDrag(_ args: Args) {
     exit(0)
 }
 
+private func cmdAXScroll(_ args: Args) -> Never {
+    guard let index = args.int("element"), index >= 0,
+          let position = args.dbl("position"), position.isFinite, (0...1).contains(position),
+          !["dx", "dy", "pages", "allow-global"].contains(where: { args.str($0) != nil || args.flag($0) }) else {
+        fail("语义滚动使用 --window <id> --element <index> --position <0..1>")
+    }
+    let (pid, windowID) = inputTarget(args)
+    guard let pid, let windowID else { fail("语义滚动需要显式绑定 --window", code: 5) }
+    enforceGuard(pid: pid, action: "scroll AX")
+    guard let paths = loadSnapshotPaths(pid, windowID: windowID), paths.indices.contains(index),
+          let element = elementAt(pid: pid, path: paths[index], windowID: windowID) else {
+        fail("请先对同一窗口运行 ax-tree，取得有效元素 index", code: 5)
+    }
+
+    let scrollBar: AXUIElement
+    let role = axStr(element, kAXRoleAttribute)
+    if role == (kAXScrollBarRole as String) {
+        scrollBar = element
+    } else if role == (kAXScrollAreaRole as String) {
+        guard let bar = axAttr(element, kAXVerticalScrollBarAttribute),
+              CFGetTypeID(bar) == AXUIElementGetTypeID() else {
+            fail("目标区域未公开垂直滚动条，请指定窗口内的 AXScrollBar", code: 5)
+        }
+        scrollBar = bar as! AXUIElement
+    } else {
+        fail("目标元素应为 AXScrollBar 或 AXScrollArea", code: 5)
+    }
+    guard axStr(scrollBar, kAXRoleAttribute) == (kAXScrollBarRole as String),
+          elementBelongsToAXWindow(scrollBar, pid: pid, windowID: windowID) else {
+        fail("滚动条不属于目标窗口", code: 5)
+    }
+
+    let tolerance = 0.0001
+    func readPosition() -> Double? {
+        guard elementBelongsToAXWindow(scrollBar, pid: pid, windowID: windowID),
+              let value = (axAttr(scrollBar, kAXValueAttribute) as? NSNumber)?.doubleValue,
+              value.isFinite, (0...1).contains(value) else { return nil }
+        return value
+    }
+    guard let before = readPosition() else { fail("滚动条没有可读的 0..1 AXValue", code: 5) }
+    let alreadySatisfied = abs(before - position) <= tolerance
+    var after: Double? = before
+    if !alreadySatisfied {
+        var settable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(scrollBar, kAXValueAttribute as CFString, &settable) == .success,
+              settable.boolValue,
+              elementBelongsToAXWindow(scrollBar, pid: pid, windowID: windowID) else {
+            fail("目标滚动条 AXValue 不可写", code: 5)
+        }
+        let result = AXUIElementSetAttributeValue(scrollBar, kAXValueAttribute as CFString, NSNumber(value: position))
+        guard result == .success else { fail("滚动位置未确认: \(axErrorName(result))", code: 3) }
+        let started = nowNs()
+        repeat {
+            after = readPosition()
+            if let after, abs(after - position) <= tolerance { break }
+            usleep(20_000)
+        } while after != nil && msSince(started) < 350
+    }
+    let verified = after.map { abs($0 - position) <= tolerance } ?? false
+    if gJSONMode {
+        emit(["ok": verified, "mode": "ax-scrollbar", "target": Int(pid), "windowId": Int(windowID),
+              "element": index, "before": before, "after": after as Any? ?? NSNull(), "requested": position,
+              "verification": verified ? (alreadySatisfied ? "already_satisfied" : "ax_value_matches") : "ax_value_unconfirmed"])
+    } else {
+        emitText(verified ? "滚动位置已确认：\(position)" : "滚动位置未确认")
+    }
+    exit(verified ? 0 : 3)
+}
+
 func cmdScroll(_ args: Args) {
     gJSONMode = args.flag("json")
+    if ["element", "position"].contains(where: { args.str($0) != nil || args.flag($0) }) {
+        cmdAXScroll(args)
+    }
     let dx = args.str("dx").map { Int32($0) } ?? 0
     let dy = args.str("dy").map { Int32($0) }
         ?? args.str("pages").map { raw in
@@ -440,7 +512,10 @@ func cmdScroll(_ args: Args) {
     if pid != nil, window == nil { fail("找不到滚动目标窗口；请用 --window 指定", code: 5) }
     let location = point ?? window.map { CGPoint(x: $0.bounds.midX, y: $0.bounds.midY) }
     scrollMouse(dx: dx, dy: dy, at: location, pid: pid, window: window)
-    if gJSONMode { emit(["ok": true, "dx": dx, "dy": dy, "target": pid ?? 0, "windowId": window?.id ?? 0]) }
+    if gJSONMode {
+        emit(["ok": true, "mode": pid == nil ? "global" : "targeted", "verification": "not_requested",
+              "dx": dx, "dy": dy, "target": pid ?? 0, "windowId": window?.id ?? 0])
+    }
     else { emitText("✅ scroll dx=\(dx) dy=\(dy)") }
     exit(0)
 }

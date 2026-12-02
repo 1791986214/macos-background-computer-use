@@ -1,7 +1,7 @@
 import Foundation
 import AppKit
 
-let VERSION = "0.6.6"
+let VERSION = "0.6.7"
 
 func usage() {
     print("""

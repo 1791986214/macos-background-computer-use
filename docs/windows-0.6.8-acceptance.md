@@ -9,7 +9,7 @@ Windows 10 19045 x64 普通用户桌面安装了引擎、轻量客户端和 Work
 | 两步工作流 | 首次模板逐步确认 2→3→4，第二个引擎会话用新的参数槽值确认 4→5→6；不保存状态值或业务输入。 |
 | 前台与光标 | 普通 Invoke/SetValue 的默认自动聚焦曾令后台目标移到前台。关闭 UI Automation 的 AutoSetFocus 后，遮挡点击、后台文本写入、原生覆盖窗出现和退出均获实机验证。原生按钮的 BM_CLICK 对照通过独立计数和焦点测试。 |
 | 截图 | 一次性 WGC 的窗口身份、PNG 尺寸、合成画布像素通过。最小化窗口明确返回对应状态。持续帧另以有单调序号、不同颜色的真实动画验收。 |
-| 企业微信 | 5.0.13.8030 在 WeChatLogin 登录窗。Raw / Control / Content 三种 UIA 视图各观测到 2 个节点，同时探测了 MSAA 和窗口类。登录后聊天区和付款表单需要另测。 |
+| 企业微信 | 5.0.13.8030 已实机登录。通过桌面界面依次进入工作台、审批和付款，确认六项空白字段及提交/取消按钮，点击取消后返回消息。初始登录窗的三种 UIA 视图各返回 2 个节点，登录后的主窗类型为 WeWorkWindow。 |
 
 真人并发和双屏混合 DPI 在这台机器上没有实测条件。独立测试不据此解锁整个兼容性矩阵。显式前台兼容模式和后台输入的结果分别报告。[Microsoft UIA 自动聚焦说明](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation2-put_autosetfocus)
 

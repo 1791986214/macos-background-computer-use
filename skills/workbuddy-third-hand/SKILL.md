@@ -82,6 +82,14 @@ wbcu.exe version
 
 本技能是**第 3 档**，不是万能替代品。能在终端里干的事不要动 GUI。
 
+### 可选的办公 CLI 样例（macOS）
+
+在仓库根目录，`python3 harnesses/discover.py` 可只读检查 `textutil`、`soffice` 和
+`agent-browser` 的可执行路径。检测到路径仅表示程序存在，浏览器 MCP 注册状态需由宿主确认。
+`python3 harnesses/textutil.py extract <文件> --json` 提取正文，
+`python3 harnesses/textutil.py txt-to-rtf <UTF-8.txt> <新文件.rtf> --json` 转换并回读校验。
+需要办公文件内容时可直接调用，无需建立桌面会话。详见 `docs/office-harness.md`。
+
 ### 网页 vs 原生：先选对工具
 
 | 目标 | 用什么 | 调用方式 |

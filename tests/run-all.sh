@@ -59,6 +59,7 @@ run_check() {
 
 run_unit() {
   run_check native-unit "$HERE/unit/run.sh"
+  run_check upstream-preflight node --test "$HERE/unit/third-hand-preflight.cjs" "$HERE/unit/third-hand-install-update.cjs"
   run_check version-consistency "$HERE/regression/version-consistency.sh"
   run_check mcp-stdio node --test "$HERE/unit/mcp-stdio.mjs"
   run_check workflow-unit python3 -I -B "$HERE/harness/test_workflow.py"

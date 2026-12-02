@@ -54,7 +54,7 @@ echo "== 发布 $RID =="
 echo "== 附带技能与脚本 =="
 mkdir -p "$STAGE/skill"
 cp -R "$ROOT/skills/workbuddy-third-hand/." "$STAGE/skill/"
-cp "$ROOT/tests/fixtures/win/bench-worker.ps1" "$ROOT/tests/fixtures/win/wgc-live-verify.mjs" "$ROOT/tests/fixtures/win/README-wgc-live.md" "$STAGE/testapps/"
+cp "$ROOT/tests/integration/upstream-real-package.cjs" "$ROOT/tests/fixtures/win/bench-worker.ps1" "$ROOT/tests/fixtures/win/wgc-live-verify.mjs" "$ROOT/tests/fixtures/win/README-wgc-live.md" "$STAGE/testapps/"
 [ -f "$STAGE/wbcu.exe" ] && [ -f "$STAGE/wbcuf.exe" ] || exit 1
 cp "$ROOT/src-windows/install.ps1" "$ROOT/src-windows/uninstall.ps1" "$STAGE/"
 cp "$ROOT/src-windows/install-windows.ps1" "$STAGE/"

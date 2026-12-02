@@ -35,7 +35,8 @@ fi
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 PKG="$STAGE/third-hand-v$VER"
-mkdir -p "$PKG/bin" "$PKG/skill" "$PKG/harnesses" "$PKG/docs"
+mkdir -p "$PKG/bin" "$PKG/skill" "$PKG/harnesses" "$PKG/docs" "$PKG/mcp"
+cp "$REPO/mcp/wbcu-mcp" "$REPO/mcp/wbcu-mcp.mjs" "$PKG/mcp/"
 
 cp "$REPO/bin/wbcu" "$PKG/bin/wbcu"
 cp -R "$SKILL_SRC" "$PKG/skill/"

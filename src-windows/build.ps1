@@ -46,6 +46,7 @@ try {
     Publish-Project 'Wbcu.GuiTests/Wbcu.GuiTests.csproj' $testapps
 
     Copy-Item -LiteralPath (Join-Path $repo 'skills/workbuddy-third-hand') -Destination (Join-Path $stage 'skill') -Recurse
+    Copy-Item -LiteralPath (Join-Path $repo 'tests/integration/upstream-real-package.cjs') -Destination $testapps
     Copy-Item -LiteralPath (Join-Path $repo 'tests/fixtures/win/bench-worker.ps1') -Destination $testapps
     foreach ($script in 'install.ps1', 'uninstall.ps1', 'install-windows.ps1') {
         Copy-Item -LiteralPath (Join-Path $here $script) -Destination $stage

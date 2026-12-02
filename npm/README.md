@@ -1,8 +1,6 @@
 # workbuddy-third-hand (npm 包)
 
-> **版本说明**：npm 包版本与引擎版本分开。本包 `0.6.3` 内含引擎 `0.6.2`
-> （`0.6.3` 只修了下载器：Node 的 `https` 不读 `HTTPS_PROXY`，加 curl 兜底 + 镜像支持）。
-> 用 `wbcu version` 看引擎版本，`wbcu --npm-info` 同时看两者。
+> **版本说明**：此包装器的 package.json 为 `0.6.6`，下载映射固定到 `v0.6.6-rc1` 的资产。npm 安装阶段的 `WBCU_DOWNLOAD_BASE` 与新版技能运行时的 `WBCU_UPDATE_MIRROR` 用途不同。[技能启动更新说明](../updates/README.md)
 
 WorkBuddy Third Hand 的 npm 分发通道。装上之后你得到的是 `wbcu` 命令
 （Windows 上是 `wbcu.exe` 原生引擎），以及一份装到 WorkBuddy 技能目录里的 `SKILL.md`。
@@ -47,8 +45,8 @@ wbcu doctor
 
 | 平台 | 资产 | 状态 |
 |---|---|---|
-| `win32-x64` | `wbcu-windows-win-x64-0.6.2.zip` | 可装；**真机 GUI 验收未做** |
-| `darwin-arm64` | `wbcu-macos-arm64-0.6.2.zip` | 可装；本机 `selftest 53/53` 已验证 |
+| `win32-x64` | `wbcu-windows-win-x64-0.6.6.zip` | 可装；**真机 GUI 验收未做** |
+| `darwin-arm64` | `wbcu-macos-arm64-0.6.6.zip` | 可装；本机 `selftest 53/53` 已验证 |
 | `win32-arm64` / `darwin-x64` | — | 未发布，装的时候会明确报不支持 |
 
 ## 边界（不要当成已支持）

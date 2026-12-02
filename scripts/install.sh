@@ -60,21 +60,7 @@ cp -R "$OVERLAY" "$SHARE/"
 echo "   已安装覆盖层：$SHARE/ThirdHandOverlay.app（LSUIElement）"
 
 # MCP 启动器：动态解析 node，不硬编码版本号路径，WorkBuddy 升级 node 不会断链
-cat > "$BIN_DST/wbcu-mcp" <<'LAUNCHER'
-#!/bin/bash
-DIR="$HOME/.local/share/wbcu"
-NODE="${WB_NODE:-}"
-if [ -z "$NODE" ] || [ ! -x "$NODE" ]; then NODE="$(command -v node 2>/dev/null || true)"; fi
-if [ -z "$NODE" ]; then
-  NODE="$(ls -d "$HOME"/.workbuddy/binaries/node/versions/*/bin/node 2>/dev/null | head -1)"
-fi
-if [ -z "$NODE" ]; then
-  echo "找不到 node（可设 WB_NODE 指向 node 可执行文件）" >&2
-  exit 1
-fi
-exec "$NODE" "$DIR/wbcu-mcp.mjs" "$@"
-LAUNCHER
-chmod 0755 "$BIN_DST/wbcu-mcp"
+install -m 0755 "$REPO/mcp/wbcu-mcp" "$BIN_DST/wbcu-mcp"
 
 echo "✅ 已安装："
 echo "   $BIN_DST/wbcu"

@@ -40,6 +40,8 @@ done
 echo "=== Third Hand $VERSION 安装 ==="
 mkdir -p "$BIN_DST" "$SHARE/docs" "$SKILLS"
 install -m 0755 "$HERE/bin/wbcu" "$BIN_DST/wbcu"
+install -m 0755 "$HERE/mcp/wbcu-mcp" "$BIN_DST/wbcu-mcp"
+install -m 0644 "$HERE/mcp/wbcu-mcp.mjs" "$SHARE/wbcu-mcp.mjs"
 for harness in discover textutil workflow; do
   install -m 0755 "$HERE/harnesses/$harness.py" "$BIN_DST/wbcu-$harness"
 done

@@ -26,17 +26,25 @@ agent_created: true
 
 ---
 
-## 〇、第一步：判断平台（v0.6.0）
+## 每次任务的第一条工具调用
 
-一个技能，两个引擎，**动作语义相同、底层能力不同**。开工前先确认自己在哪个系统上：
+WorkBuddy 载入本技能后，先调用技能内的入口，读它返回的本地版本、上游版本和状态，再执行用户的动作。脚本随本技能安装。若技能来源显示自定义目录，以实际加载的 SKILL.md 所在目录为准。
 
-```bash
-# macOS
-wbcu version
+macOS：
 
-# Windows（PowerShell / cmd）
-wbcu.exe version
+```sh
+bash "$HOME/.workbuddy/skills/workbuddy-third-hand/scripts/enter.sh"
 ```
+
+Windows PowerShell：
+
+```powershell
+& "$env:USERPROFILE/.workbuddy/skills/workbuddy-third-hand/scripts/enter.cmd"
+```
+
+入口会自动对照 GitHub main 的版本。有匹配的可信完整包时，自动校验并同步引擎、技能与平台配套组件。默认先试镜像，再试 GitHub 直连。上游暂未发包、断网或本地版本较新时，继续本地任务。已更新时重新读取磁盘上的 SKILL.md，再用新版本操作。成功检查缓存 6 小时，网络失败缓存 5 分钟；需要立即重查时在入口后加 `--force`。也可直接把原生参数传给入口（例如 `enter.cmd version`），先预检再执行同一引擎命令。后续每次点击无需联网。
+
+## 判断平台
 
 | 平台 | 引擎 | 二进制 | 底层技术 |
 |---|---|---|---|

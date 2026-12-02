@@ -2,6 +2,8 @@
 
 ## [Unreleased] 0.6.8
 
+- 技能任务入口和 Mac MCP 启动器自动检查上游，按镜像、GitHub 依次取版本与匹配完整包；无网继续本地。[更新机制](updates/README.md)
+
 Windows 新增可复用的控件和工作流记忆，Worker 按用户/会话隔离，轻量客户端与引擎一起交付。修复守护进程保留父进程管道、UIA 默认自动聚焦以及合法提前帧被丢弃的问题。剩余焦点兼容边界和实机计数见 [Windows 验收](docs/windows-0.6.8-acceptance.md)。
 
 - macOS 会话绑定 PID 和窗口，显式 `session rebind --id ... --window ...` 才会改绑。后台输入按窗口查找与验证结果；无法确认消费的 AXPress 不再重试。

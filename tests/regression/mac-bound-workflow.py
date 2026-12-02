@@ -54,6 +54,12 @@ def main():
         def count(sid):
             item = next(x for x in inspect(sid) if x.get("identifier") == "countLabel")
             return int((item.get("value") or item.get("title")).split(" = ")[1])
+        def experience_counts():
+            database = json.loads(Path(env["WBCU_EXPERIENCE_DIR"], "v2.json").read_text())
+            entries = list(database["apps"][APP]["entries"].values())
+            assert len(entries) == 1, entries
+            entry = entries[0]
+            return entry["successCount"], entry["failureCount"]
         def click(sid, n):
             return cli("session","click","--id",sid,"--identifier","btnCount","--expect-el","id:countLabel",
                        "--expect",f"count = {n}","--match","strict","--focus-check")
@@ -71,9 +77,11 @@ def main():
             events = event_count()
             first = click(sid,1)
             assert count(sid) == 1 and event_count() == events + 1 and first["method"] == "ax"
+            assert experience_counts() == (1, 0)
             other = begin(); sessions.append(other)
             second = click(other,2)
             assert second["experience"].startswith("hit") and count(other) == 2 and event_count() == events+2, second
+            assert experience_counts() == (2, 0), "candidate hit must persist the second verified success"
             fixture_command("secondWindow")
             assert not any(item.get("identifier") == "secondaryState" for item in inspect(sid))
             bad = cli("session","click","--id",sid,"--identifier","secondaryState",ok=False)
@@ -96,6 +104,7 @@ def main():
                 engine_ms.append(result["timing"]["totalMs"]); hits+=int(result["experience"].startswith("hit"))
                 assert result["result"]=="success" and result["verificationReport"]["clickConsumed"]=="proven"
             assert count(other)==102 and event_count()==events+106
+            assert experience_counts() == (102, 0)
             assert front()==foreground and point()==mouse
             print(json.dumps({"status":"PASS","direct_samples":100,"failures":0,"repeat_hits":hits,
                 "engine_ms":quantiles(engine_ms),"cli_e2e_ms":quantiles(sample_ms),"cold_lookup":first["experience"],

@@ -74,8 +74,14 @@ private func expLoad() -> ExpDB {
 
 private func expWithLock(_ update: () throws -> Void) throws {
     let directory = expDirectory()
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
-                                            attributes: [.posixPermissions: 0o700])
+    if mkdir(directory.path, 0o700) != 0 {
+        // Other sessions reuse this directory and may create it concurrently.
+        // Never follow a final-component symbolic link into a different store.
+        guard errno == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var existing = stat()
+        guard lstat(directory.path, &existing) == 0,
+              existing.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else { throw POSIXError(.ENOTDIR) }
+    }
     let lock = directory.appendingPathComponent("write.lock")
     let descriptor = open(lock.path, O_WRONLY | O_CREAT | O_NOFOLLOW, 0o600)
     guard descriptor >= 0 else { throw POSIXError(.EIO) }

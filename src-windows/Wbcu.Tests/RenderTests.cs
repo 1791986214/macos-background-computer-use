@@ -180,7 +180,7 @@ public class ExperienceTests
     [Fact]
     public void Application_key_is_opaque_and_separates_namespaces_and_windows()
     {
-        const string exe = @"C:\Users\Private\CustomerX.exe";
+        const string exe = @"C:\FixtureRoot\Private\CustomerX.exe";
         const string cls = "PrivateWindowClass";
         var key = AppExperience.KeyOf(exe, "", cls);
         Assert.True(AppExperience.IsKey(key));
@@ -195,7 +195,7 @@ public class ExperienceTests
     [Fact]
     public void Memory_writes_only_structure_and_statistics_and_is_bound_to_build()
     {
-        var app = AppExperience.KeyOf(@"C:\Users\Private\CustomerX.exe", "", "Fixture");
+        var app = AppExperience.KeyOf(@"C:\FixtureRoot\Private\CustomerX.exe", "", "Fixture");
         var build = AppExperience.HashKey(app, "1.2.3.4", "old-file");
         var newBuild = AppExperience.HashKey(app, "1.2.3.4", "new-file");
         var exp = new AppExperience

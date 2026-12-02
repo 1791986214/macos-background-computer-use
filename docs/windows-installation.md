@@ -8,7 +8,7 @@
 | GitHub 预发布资产 | `v0.6.6-rc1`，内含引擎 `0.6.5` | 历史版本 |
 | GitHub Release 上的 npm tarball | `workbuddy-third-hand@0.6.6`，内含引擎 `0.6.5` | 历史 npm 安装入口 |
 
-候选不使用旧 Release 的 URL 或 SHA256。安装前从交付方取得候选 ZIP 和对应 SHA256。历史 Windows ZIP 的校验值仍为 `508f9f2d4ba6cd767cd1d93ecd499dd30be9222ffb649f2f0a6cc9f7722d7acd`。与 `npm/lib/platform.js` 一致。
+候选不使用旧 Release 的 URL 或 SHA256。安装前从交付方取得候选 ZIP 和对应 SHA256。历史 Release 渠道的当前包 SHA256：`508f9f2d4ba6cd767cd1d93ecd499dd30be9222ffb649f2f0a6cc9f7722d7acd`。与 `npm/lib/platform.js` 一致。
 
 ### 历史 npm 入口（Node 18+）
 

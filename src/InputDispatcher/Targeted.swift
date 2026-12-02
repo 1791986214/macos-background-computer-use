@@ -27,13 +27,44 @@ let EVFIELD_WINDOW_CONTEXT = CGEventField(rawValue: 58)!     // 未文档化：�
 let EVFIELD_WIN_UNDER_PTR = CGEventField(rawValue: 91)!      // kCGMouseEventWindowUnderMousePointer
 let EVFIELD_WIN_HANDLER = CGEventField(rawValue: 92)!        // ...ThatCanHandleThisEvent
 
+/// 屏幕事件按 PID 投递，窗口字段不可作为回执。已知可能命中同一进程别的窗口时停止。
+func targetedMouseWindowIsSafe(pid: pid_t, windowID: CGWindowID, frame: CGRect,
+                               points: [CGPoint]) -> Bool {
+    let windows = listCGWindows(onScreenOnly: true).filter { $0.pid == pid }
+    let isFrontApp = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    let focused = isFrontApp ? focusedAXWindowID(pid: pid) : nil
+    return allowsTargetedMouseDispatch(windowID: windowID, frame: frame, points: points,
+                                       windows: windows, isFrontApp: isFrontApp, focused: focused)
+}
+
+func allowsTargetedMouseDispatch(windowID: CGWindowID, frame: CGRect, points: [CGPoint],
+                                 windows: [CGWin], isFrontApp: Bool, focused: CGWindowID?) -> Bool {
+    guard let target = windows.first(where: { $0.id == windowID }), target.bounds == frame,
+          points.allSatisfy(frame.contains) else { return false }
+    let siblings = windows.filter {
+        $0.pid == target.pid && $0.id != windowID && $0.alpha > 0.02
+            && $0.bounds.width > 2 && $0.bounds.height > 2
+    }
+    guard !siblings.contains(where: { sibling in points.contains(where: sibling.bounds.contains) }) else {
+        return false
+    }
+    if isFrontApp {
+        if let focused { return focused == windowID }
+        return siblings.isEmpty
+    }
+    return true
+}
+
 /// 定向点击：坐标点用「全局屏幕坐标（左上原点 point）」，内部换算成窗口局部坐标
+@discardableResult
 func targetedClick(at globalPoint: CGPoint,
                    pid: pid_t,
                    windowId: CGWindowID,
                    windowFrame: CGRect,
                    button: String = "left",
-                   clickCount: Int = 1) {
+                   clickCount: Int = 1) -> Bool {
+    guard clickCount > 0, windowFrame.contains(globalPoint),
+          CGPreflightPostEventAccess() else { return false }
     let local = windowLocal(from: globalPoint, in: windowFrame)
 
     let (down, up, btn): (CGEventType, CGEventType, CGMouseButton) = {
@@ -56,46 +87,67 @@ func targetedClick(at globalPoint: CGPoint,
         return e
     }
 
-    // 预热：先投一个带窗口上下文的 mouseMoved。
-    // 非激活窗口的第一次 mouseDown 常被系统吞掉用于「激活」，预热可避开这个坑。
-    if let primer = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
-                            mouseCursorPosition: globalPoint, mouseButton: .left) {
-        primer.setIntegerValueField(EVFIELD_WINDOW_NUMBER, value: Int64(windowId))
-        primer.setIntegerValueField(EVFIELD_WINDOW_CONTEXT, value: 12345)
-        cgSetWindowLocation?(primer, local)
-        primer.postToPid(pid)
-        usleep(35_000)
+    // 在投递任何事件前构造所有按下和抬起事件，避免分配失败留下半个点击。
+    var pairs: [(down: CGEvent, up: CGEvent)] = []
+    for i in 1...clickCount {
+        guard let downEvent = mk(down, Int64(i)), let upEvent = mk(up, Int64(i)) else { return false }
+        pairs.append((downEvent, upEvent))
     }
+    guard let primer = mk(.mouseMoved, 0),
+          targetedMouseWindowIsSafe(pid: pid, windowID: windowId, frame: windowFrame,
+                                    points: [globalPoint]) else { return false }
 
-    for i in 1...max(1, clickCount) {
-        mk(down, Int64(i))?.postToPid(pid)
+    // 非激活窗口使用带窗口上下文的 mouseMoved 预热。
+    primer.postToPid(pid)
+    usleep(35_000)
+    for (index, pair) in pairs.enumerated() {
+        guard targetedMouseWindowIsSafe(pid: pid, windowID: windowId, frame: windowFrame,
+                                        points: [globalPoint]) else { return false }
+        pair.down.postToPid(pid)
         usleep(28_000)
-        mk(up, Int64(i))?.postToPid(pid)
-        if i < clickCount { usleep(80_000) }
+        pair.up.postToPid(pid)
+        if index + 1 < pairs.count { usleep(80_000) }
     }
+    return true
 }
 
 /// 定向拖拽：Down → 若干 Dragged → Up，全部带窗口上下文
+@discardableResult
 func targetedDrag(from a: CGPoint, to b: CGPoint,
-                  pid: pid_t, windowId: CGWindowID, windowFrame: CGRect) {
+                  pid: pid_t, windowId: CGWindowID, windowFrame: CGRect) -> Bool {
+    guard windowFrame.contains(a), windowFrame.contains(b),
+          CGPreflightPostEventAccess() else { return false }
     func mk(_ type: CGEventType, _ p: CGPoint) -> CGEvent? {
         guard let e = CGEvent(mouseEventSource: nil, mouseType: type,
                               mouseCursorPosition: p, mouseButton: .left) else { return nil }
         e.setIntegerValueField(.mouseEventClickState, value: 1)
         e.setIntegerValueField(EVFIELD_WINDOW_NUMBER, value: Int64(windowId))
         e.setIntegerValueField(EVFIELD_WINDOW_CONTEXT, value: 12345)
+        e.setIntegerValueField(EVFIELD_WIN_UNDER_PTR, value: Int64(windowId))
+        e.setIntegerValueField(EVFIELD_WIN_HANDLER, value: Int64(windowId))
         cgSetWindowLocation?(e, windowLocal(from: p, in: windowFrame))
         return e
     }
-    mk(.leftMouseDown, a)?.postToPid(pid)
+    guard let down = mk(.leftMouseDown, a), let up = mk(.leftMouseUp, b) else { return false }
+    var dragged: [CGEvent] = []
+    var points = [a]
     let steps = 16
     for i in 1...steps {
         let t = Double(i) / Double(steps)
         let p = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
-        mk(.leftMouseDragged, p)?.postToPid(pid)
+        guard let move = mk(.leftMouseDragged, p) else { return false }
+        dragged.append(move)
+        points.append(p)
+    }
+    guard targetedMouseWindowIsSafe(pid: pid, windowID: windowId, frame: windowFrame,
+                                    points: points) else { return false }
+    down.postToPid(pid)
+    for move in dragged {
+        move.postToPid(pid)
         usleep(11_000)
     }
-    mk(.leftMouseUp, b)?.postToPid(pid)
+    up.postToPid(pid)
+    return true
 }
 
 // MARK: - 结果验证器
@@ -103,11 +155,13 @@ func targetedDrag(from a: CGPoint, to b: CGPoint,
 // 投递成功 ≠ 操作成功。必须观察目标 UI 真的变了。
 // 这里用「AX 树指纹」做前后对比：对同一 pid 取 (role|title|value|enabled) 的稳定摘要。
 
-func axFingerprint(pid: pid_t, maxNodes: Int = 600) -> (hash: String, nodes: Int) {
-    let snap = walkAX(pid: pid, maxDepth: 14, maxNodes: maxNodes, includeActions: false, skipMenuBar: true)
+func axFingerprint(pid: pid_t, windowID: CGWindowID? = nil, maxNodes: Int = 600) -> (hash: String, nodes: Int) {
+    let snap = walkAX(pid: pid, maxDepth: 14, maxNodes: maxNodes,
+                      includeActions: false, skipMenuBar: true, windowID: windowID)
+    guard let root = snap.items.first, root.role != "?" else { return ("", 0) }
     var h = 5381
     for it in snap.items {
-        for ch in (it.role + "|" + it.title + "|" + it.value + "|" + it.desc) .unicodeScalars {
+        for ch in (it.role + "|" + it.title + "|" + it.value + "|" + it.desc + "|" + String(it.enabled)) .unicodeScalars {
             h = (h &* 33) &+ Int(ch.value & 0xFFFF)
         }
     }
@@ -118,138 +172,31 @@ func axFingerprint(pid: pid_t, maxNodes: Int = 600) -> (hash: String, nodes: Int
 //
 // 注意：这里只发命令、读状态，不参与投递。可视化层挂掉，投递照常。
 
-let GHOST_SOCK_PATH = "/tmp/wbcu-ghost.sock"
-
-func ghostDaemonAlive() -> Bool { FileManager.default.fileExists(atPath: GHOST_SOCK_PATH) }
-
-/// 发一条命令并读取 daemon 回写的状态行（超时返回 nil）
-@discardableResult
-func ghostCall(_ payload: [String: Any], timeoutMs: Int = 900) -> [String: Any]? {
-    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    guard fd >= 0 else { return nil }
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let bytes = Array(GHOST_SOCK_PATH.utf8)
-    withUnsafeMutablePointer(to: &addr.sun_path) { p in
-        p.withMemoryRebound(to: CChar.self, capacity: 104) { dst in
-            for (i, b) in bytes.enumerated() where i < 103 { dst[i] = CChar(bitPattern: b) }
-        }
-    }
-    let size = socklen_t(MemoryLayout<sockaddr_un>.size)
-    let rc = withUnsafePointer(to: &addr) { p in
-        p.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, size) }
-    }
-    guard rc == 0 else { close(fd); return nil }
-
-    if let d = try? JSONSerialization.data(withJSONObject: payload),
-       let s = String(data: d, encoding: .utf8) {
-        _ = (s + "\n").withCString { write(fd, $0, strlen($0)) }
-    }
-
-    // 非阻塞读，最多等 timeoutMs
-    var tv = timeval(tv_sec: timeoutMs / 1000, tv_usec: Int32((timeoutMs % 1000) * 1000))
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-    var buf = [UInt8](repeating: 0, count: 4096)
-    let n = read(fd, &buf, buf.count)
-    close(fd)
-    guard n > 0, let obj = try? JSONSerialization.jsonObject(with: Data(buf[0..<n])) as? [String: Any] else { return nil }
-    return obj
-}
-
-/// 找覆盖层 bundle 的可执行文件（不存在就回退到当前二进制）
-func ghostOverlayBundleExecutable() -> String? {
-    let candidates = [
-        FileManager.default.currentDirectoryPath + "/build/ThirdHandOverlay.app/Contents/MacOS/wbcu",
-        NSHomeDirectory() + "/.local/share/wbcu/ThirdHandOverlay.app/Contents/MacOS/wbcu"
-    ]
-    for c in candidates where FileManager.default.isExecutableFile(atPath: c) { return c }
-    return nil
-}
-
-/// 确保 ghost daemon 在跑。
-///
-/// `waitForReady: false` 用于「现在不需要画，但想提前预热」的场景（例如会话建立）：
-/// 拉起进程后立刻返回，不阻塞调用方。真正要画的时候（goto）会再等就绪。
-/// 找 ghost daemon 的 pid。
-/// 优先读 pid 文件（daemon 自己写的）；没有就按命令行特征扫一遍做兜底，
-/// 因为历史版本启动的 daemon 不会写 pid 文件。
-func ghostDaemonPid() -> pid_t? {
-    if let s = try? String(contentsOfFile: ghostPidPath(), encoding: .utf8),
-       let p = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)), kill(p, 0) == 0 {
-        return p
-    }
-    let ps = Process()
-    ps.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-    ps.arguments = ["-f", "ThirdHandOverlay.app/Contents/MacOS/wbcu ghost daemon"]
-    let pipe = Pipe()
-    ps.standardOutput = pipe
-    ps.standardError = FileHandle.nullDevice
-    try? ps.run()
-    let d = pipe.fileHandleForReading.readDataToEndOfFile()
-    ps.waitUntilExit()
-    let out = String(data: d, encoding: .utf8) ?? ""
-    for line in out.split(separator: "\n") {
-        if let p = pid_t(line.trimmingCharacters(in: .whitespaces)) { return p }
-    }
-    return nil
-}
-
-func ensureGhostDaemon(waitForReady: Bool = true) {
-    if ghostDaemonAlive(), ghostCall(["op": "ping"], timeoutMs: 300) != nil { return }
-    // 记下用户当前的前台 App，通过环境变量交给 daemon：
-    // daemon 是个 NSApplication，启动完成后会被系统激活（前台变成 wbcu）。
-    // 由 daemon 自己在「启动完成」之后还原前台，顺序才确定 ——
-    // 在 CLI 这边还原会因为时机太早而被 daemon 随后的激活覆盖（实测竞态）。
-    let frontBefore = NSWorkspace.shared.frontmostApplication
-    try? FileManager.default.removeItem(atPath: GHOST_SOCK_PATH)
-    // 优先用 LSUIElement bundle 里的可执行文件：
-    // 它是「代理型 App」，NSApp.run() 渲染窗口但不会把自己激活，从根上不抢前台。
-    let bundleExe = ghostOverlayBundleExecutable()
-    let exe = bundleExe ?? CommandLine.arguments[0]
-    let path = exe.hasPrefix("/") ? exe : (FileManager.default.currentDirectoryPath + "/" + exe)
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: path)
-    p.arguments = ["ghost", "daemon"]
-    var env = ProcessInfo.processInfo.environment
-    if let pid = frontBefore?.processIdentifier, pid != getpid() {
-        env["WBCU_GHOST_RESTORE_PID"] = String(pid)
-    }
-    p.environment = env
-    p.standardOutput = FileHandle.nullDevice
-    p.standardError = FileHandle.nullDevice
-    try? p.run()
-    guard waitForReady else { return }
-    for _ in 0..<50 {
-        if ghostDaemonAlive(), ghostCall(["op": "ping"], timeoutMs: 300) != nil {
-            // 前台还原由 daemon 自己完成（见 runGhostDaemon），这里只等它就绪
-            return
-        }
-        usleep(50_000)
-    }
+private func sendGhostAction(_ message: [String: Any], action: GhostAction?) -> [String: Any]? {
+    ghostCall(action?.payload(message) ?? message)
 }
 
 func ghostGoto(window: CGWindowID, local: CGPoint, animated: Bool = true,
-               label: String = "", pid: pid_t = 0) -> [String: Any]? {
-    ensureGhostDaemon()
-    var payload: [String: Any] = ["op": "goto", "windowId": Int(window),
-                                  "localX": local.x, "localY": local.y,
-                                  "animate": animated, "label": label]
-    // 把目标 pid 一起给 daemon：它要用这个 pid 判断「目标现在是不是前台」，
-    // 以及这个点有没有被别人的窗口盖住 —— 决定画不画光标。
-    if pid > 0 { payload["pid"] = Int(pid) }
-    return ghostCall(payload)
+               label: String = "", pid: pid_t = 0, action: GhostAction? = nil) -> [String: Any]? {
+    guard ensureGhostDaemon(owner: action?.owner) else { return nil }
+    return sendGhostAction(["op": "goto", "windowId": Int(window), "localX": local.x, "localY": local.y,
+                            "animate": animated, "label": label, "pid": Int(pid)], action: action)
 }
 
-func ghostGoto(global p: CGPoint, animated: Bool = false, label: String = "") -> [String: Any]? {
-    ensureGhostDaemon()
-    return ghostCall(["op": "goto", "x": p.x, "y": p.y, "animate": animated, "label": label])
+func ghostGoto(global p: CGPoint, animated: Bool = false, label: String = "",
+               action: GhostAction? = nil) -> [String: Any]? {
+    guard ensureGhostDaemon(owner: action?.owner) else { return nil }
+    return sendGhostAction(["op": "goto", "x": p.x, "y": p.y, "animate": animated, "label": label],
+                           action: action)
 }
 
-func ghostPress(_ label: String = "") -> [String: Any]? { ghostCall(["op": "press", "label": label]) }
-func ghostFeedback(_ ok: Bool, _ label: String = "") -> [String: Any]? {
-    ghostCall(["op": "feedback", "ok": ok, "label": label])
+func ghostPress(_ label: String = "", action: GhostAction? = nil) -> [String: Any]? {
+    sendGhostAction(["op": "press", "label": label], action: action)
 }
-func ghostHide() { if ghostDaemonAlive() { ghostCall(["op": "hide"], timeoutMs: 300) } }
+
+func ghostFeedback(_ ok: Bool, _ label: String = "", action: GhostAction? = nil) -> [String: Any]? {
+    sendGhostAction(["op": "feedback", "ok": ok, "label": label], action: action)
+}
 
 // MARK: - 一站式动作：光标 → 投递 → 观察 → 反馈
 //
@@ -260,6 +207,7 @@ func ghostHide() { if ghostDaemonAlive() { ghostCall(["op": "hide"], timeoutMs: 
 
 struct ActionOptions {
     var showCursor = true
+    var ghostOwner: GhostSessionOwner?
     /// fast  = 输入优先，动画并行（默认，延迟最低）
     /// normal= 短动画后投递，兼顾观感
     /// demo  = 完整动画后再投递，适合录屏/演示
@@ -271,9 +219,6 @@ struct ActionOptions {
     /// 观测超时。UI 更新通常在 100ms 内；给 400ms 足够，
     /// 再长就变成「用固定睡眠换安心」，反而不如直接退回指纹对比。
     var observeTimeoutMs = 400
-    /// 会话里上一次已知的整树指纹。用于「观测元素没变」时的兜底，
-    /// 只扫一次树即可判断「别处有没有变」，比前后各扫一次省一半。
-    var baselineFingerprint: String? = nil
     /// v0.4.3：显式期望。「做对了没有」由它裁决，而不是靠「UI 变没变」猜。
     var expectation: StateExpectation? = nil
     /// 目标应用的 bundleId（兼容层按应用退让，需要它）
@@ -300,7 +245,7 @@ struct ActionOutcome {
     // ── v0.4.2 新增：把「投递」和「成功」彻底分开 ──────────────
     /// 事件的最终裁决。false 表示「我不认为这件事做成了」，调用方必须如实上报。
     var ok = true
-    /// 事件是否真的进了目标进程（投递层的事）
+    /// 窗口检查后已提交事件，或 AXPress 确认返回成功。
     var delivered = false
     /// 没做成的具体原因；空串表示没有失败
     var failureReason = ""
@@ -335,6 +280,7 @@ func performAgentAction(global point: CGPoint,
                         label: String,
                         options: ActionOptions) -> ActionOutcome {
     let tStart = nowNs()
+    let ghostAction = options.showCursor ? GhostAction(owner: options.ghostOwner) : nil
     var out = ActionOutcome()
     let local = windowLocal(from: point, in: windowFrame)
 
@@ -342,7 +288,7 @@ func performAgentAction(global point: CGPoint,
     // 这两条是硬约束：用户的物理鼠标、用户的当前前台 App。
     // 任何一个被动过，都要在结果里如实标出来，而不是让它悄悄发生。
     let frontAppBefore = NSWorkspace.shared.frontmostApplication
-    let mouseBefore = CGEvent(source: nil)?.location ?? .zero
+    let mouseBefore = CGEvent(source: nil)?.location
     out.frontBefore = frontAppBefore?.bundleIdentifier ?? ""
 
     // ---- ① 目标窗口现在是什么状态 ----
@@ -359,38 +305,37 @@ func performAgentAction(global point: CGPoint,
     let tFocus = nowNs()
     if options.trackFocus { out.focusBefore = FocusProbe.read(pid: pid) }
 
-    // ---- ①c 兼容层：这个应用该不该「AX 优先」 ----
-    // 未验证的 macOS 大版本、或连续投递失败 3 次被降级过的应用，
-    // 一律先试 AXPress（可验证），坐标投递只作兜底。
-    let allowAXNow = options.allowAX || EventFieldCompat.preferAX(app: options.appBundle)
-
-    // ---- ①d 期望状态的前置读数 ----
-    // 必须在投递之前读，否则「本来就满足」和「点了才满足」分不开。
-    var preState: ElementReadout? = nil
-    if let exp = options.expectation, exp.value != nil {
-        let (pre, _) = ExpectedStateVerifier.locate(pid: pid, hint: exp.elementHint)
-        preState = pre
-    }
+    let shouldVerify = options.verify || options.expectation != nil
+    let exp = options.expectation ?? StateExpectation()
+    let hasExplicitExpect = exp.value != nil
+    let preState = hasExplicitExpect
+        ? ExpectedStateVerifier.locate(pid: pid, hint: exp.elementHint, windowID: windowId)
+        : ElementReadout()
     out.timing.focus = msSince(tFocus)
 
-    // ---- ② 定位目标元素 ----
     var tMark = nowNs()
-    var element = options.preResolved
-    if element == nil, allowAXNow {
-        element = findPressableElement(pid: pid, at: point)
+    var element: AXUIElement?
+    if options.allowAX {
+        if let candidate = options.preResolved,
+           isPressableElement(candidate, at: point),
+           elementBelongsToAXWindow(candidate, pid: pid, windowID: windowId) {
+            element = candidate
+        } else if options.preResolved == nil {
+            element = findPressableElement(pid: pid, at: point, windowId: windowId)
+        }
     }
     out.timing.resolve = msSince(tMark)
 
     // ---- ② 光标动画（与输入解耦）----
     // 关键改动：旧实现先等 260ms 动画再发点击，把「给人看」的成本压进了关键路径。
     // 现在 fast 模式先投递、动画并行跑，视觉层永远不阻塞执行层。
-    if options.showCursor {
-        if let st = ghostGoto(window: windowId, local: local, animated: true, label: label, pid: pid) {
-            out.cursorInfo = ["used": true, "anchored": st["anchored"] ?? false,
-                              "windowId": st["windowId"] ?? 0, "phase": st["phase"] ?? "",
-                              "suppressed": st["suppressed"] ?? false,
-                              "winW": st["winW"] ?? 0, "winH": st["winH"] ?? 0]
-        }
+    if let ghostAction,
+       let st = ghostGoto(window: windowId, local: local, animated: true, label: label,
+                         pid: pid, action: ghostAction), st["ok"] as? Bool == true {
+        out.cursorInfo = ["used": true, "anchored": st["anchored"] ?? false,
+                          "windowId": st["windowId"] ?? 0, "phase": st["phase"] ?? "",
+                          "suppressed": st["suppressed"] ?? false,
+                          "winW": st["winW"] ?? 0, "winH": st["winH"] ?? 0]
         tMark = nowNs()
         switch options.cursorMode {
         case "demo":   usleep(260_000)      // 完整动画
@@ -400,171 +345,99 @@ func performAgentAction(global point: CGPoint,
         out.timing.cursor = msSince(tMark)
     }
 
-    // ---- ③ 投递输入 ----
-    // 指纹要在计时之外扫：它是「验证」的成本，不该算进「投递」。
-    // 有显式期望时干脆不扫整树 —— 状态元素的前后读数已经能判断变化，省 60~90ms。
-    var fpBefore: (String, Int)? = nil
-    let hasExplicitExpect = !(options.expectation?.value ?? "").isEmpty
-    let needFingerprint = options.verify && options.observeElement == nil
-        && !hasExplicitExpect && options.baselineFingerprint == nil
-    if needFingerprint { fpBefore = axFingerprint(pid: pid) }
+    // 使用动作前的同一目标窗口快照，避免把前次动作后发生的变化算成本次效果。
+    let fpBefore = shouldVerify && !hasExplicitExpect
+        ? axFingerprint(pid: pid, windowID: windowId) : nil
     tMark = nowNs()
-
-    if let el = element {
-        let r = AXUIElementPerformAction(el, kAXPressAction as CFString)
-        if r == .success { out.mode = "ax"; out.delivered = true } else { out.axErr = axErrorName(r) }
-    }
-
-    if out.mode != "ax" {
-        // 坐标投递是「进程级」的：事件直接进目标进程的事件队列，
-        // 由事件自带的窗口号决定落到哪个窗口 —— 因此目标窗口被别的应用盖住
-        // 并不会让事件落到遮挡者身上（实测：完全遮挡下仍能点中）。
-        // 这条结论只在 AppKit 原生控件上成立；WKWebView 一类自建事件管线的
-        // 视图不保证，所以真正算不算成功一律以「UI 有没有变」为准。
-        targetedClick(at: point, pid: pid, windowId: windowId,
-                      windowFrame: windowFrame, button: "left", clickCount: 1)
-        out.escalated = (!options.allowAX || element == nil) ? false : true
-        out.mode = "targeted"
-        out.delivered = true
+    let currentWindows = listCGWindows(onScreenOnly: false)
+    if let liveWindow = currentWindows.first(where: { $0.id == windowId && $0.pid == pid }),
+       liveWindow.bounds == windowFrame, liveWindow.bounds.contains(point) {
+        if let element {
+            out.mode = "ax"
+            if elementBelongsToAXWindow(element, pid: pid, windowID: windowId),
+               isPressableElement(element, at: point) {
+                let result = AXUIElementPerformAction(element, kAXPressAction as CFString)
+                out.delivered = result == .success
+                if !out.delivered {
+                    out.axErr = axErrorName(result)
+                    out.failureReason = result == .cannotComplete ? "ax_press_unconfirmed" : "ax_press_failed"
+                    // cannotComplete 等错误不能确定请求是否已执行，避免再点一次。
+                    if result == .actionUnsupported {
+                        out.escalated = true
+                    }
+                }
+            } else {
+                out.failureReason = "ax_target_changed"
+            }
+        } else if options.allowAX && options.preResolved != nil {
+            out.failureReason = "ax_target_changed"
+        }
+        if (element == nil && out.failureReason.isEmpty) || out.escalated {
+            out.mode = "targeted"
+            out.delivered = targetedClick(at: point, pid: pid, windowId: windowId,
+                                          windowFrame: liveWindow.bounds)
+            out.failureReason = out.delivered ? "" : "targeted_dispatch_unavailable"
+        }
+    } else {
+        out.failureReason = "target_window_changed"
     }
     out.timing.dispatch = msSince(tMark)
-    // 光标按下反馈是「可视化」动作，走 socket 到 daemon，实测 50~70ms。
-    // 它不属于输入路径，不能算进 dispatch —— 否则每次点击都被虚报成慢 70ms。
-    if options.showCursor { _ = ghostPress(label) }
+    if out.delivered, let ghostAction, out.cursorInfo["used"] as? Bool == true {
+        _ = ghostPress(label, action: ghostAction)
+    }
 
-    // ---- ④ 验证 ----
-    // 两级策略：
-    //   ① 已知「会变的元素」→ 盯它（20~60ms）
-    //   ② 没变 / 不知道盯谁 → 整树指纹兜底
-    // 兜底是必须的：只盯一个元素会把「别处变了」误判成「什么都没变」。
     tMark = nowNs()
-    if options.verify {
-        var resolved = false
-        if let obs = options.observeElement {
-            let w = waitForElementChange(pid: pid, element: obs, timeoutMs: options.observeTimeoutMs)
-            if w.changed {
-                out.changed = true
-                out.via = w.via
-                resolved = true
-            } else {
-                out.via = "observe-timeout"
-                out.observeStale = true
+    if shouldVerify {
+        var actual = ElementReadout()
+        if let expected = exp.value, out.delivered, preState.found {
+            actual = ExpectedStateVerifier.waitFor(pid: pid, windowID: windowId, pre: preState,
+                                                   expected: expected, mode: exp.match,
+                                                   timeoutMs: exp.maxWaitMs)
+            out.changed = ExpectedStateVerifier.stateChanged(preState, actual, mode: exp.match)
+            out.via = "ax-state"
+        } else if let before = fpBefore, out.delivered, before.nodes > 0 {
+            if let observer = options.observeElement,
+               elementBelongsToAXWindow(observer, pid: pid, windowID: windowId) {
+                let observation = waitForElementChange(pid: pid, element: observer,
+                                                       timeoutMs: options.observeTimeoutMs)
+                out.observeStale = !observation.changed
             }
-        }
-        if !resolved, hasExplicitExpect, let pre = preState, pre.found {
-            // 有显式期望：重读一次状态元素判断「有没有变」，不扫整树（省 60~90ms）
-            let now = ExpectedStateVerifier.readPath(pid: pid, path: pre.path)
-            out.changed = now.found && ExpectedStateVerifier.normalize(now.stateValue)
-                != ExpectedStateVerifier.normalize(pre.stateValue)
-            out.via = "ax-state-diff"
-            resolved = true
-        }
-        if !resolved {
-            let after = axFingerprint(pid: pid)
-            out.fingerprintAfter = after.hash
-            if let base = options.baselineFingerprint, !base.isEmpty {
-                out.changed = after.hash != base
-                out.via = out.via == "observe-timeout" ? "observe-timeout+fingerprint" : "fingerprint"
-            } else if let before = fpBefore {
-                out.changed = after.hash != before.0
+            var after = axFingerprint(pid: pid, windowID: windowId)
+            if after.nodes > 0 && after.hash == before.hash {
+                usleep(75_000)
+                after = axFingerprint(pid: pid, windowID: windowId)
+            }
+            if after.nodes > 0 {
+                out.fingerprintAfter = after.hash
+                out.changed = after.hash != before.hash
                 out.via = "fingerprint"
             }
         }
-        out.verification = out.changed == nil ? "not_requested"
-            : (out.changed! ? "changed" : "no_observable_change")
-
-        // ④b 期望状态裁决：有显式期望时，它覆盖「变没变」这条弱判据。
-        //     这才是「点 7 看是不是 7」——变了但不是 7，就是失败。
-        if let exp = options.expectation {
-            var pre = preState ?? ElementReadout(found: false)
-            var actual = ElementReadout(found: false)
-            var elsewhere: ElementReadout? = nil
-            if pre.found, let want = exp.value, !want.isEmpty {
-                // 三段式，目的是「该等的等、不该等的别等」：
-                //   ① 先读一次（多数 UI 一帧内就更新）
-                //   ② 最多 120ms 等主元素命中；一旦发现「变了但不对」立刻跳出
-                //   ③ 仍未命中 → 按值在窗口里搜一次（结果可能落在另一个元素上，
-                //      计算器的 «表达式行 / 结果行» 就是这种）
-                //   ④ 还不行 → 再给 maxWaitMs 的耐心（慢应用 / 异步渲染）
-                // 旧写法是死等主元素路径匹配，遇到 ③ 这类界面必然白等到超时（实测 600ms）。
-                var a = ExpectedStateVerifier.readPath(pid: pid, path: pre.path)
-                var matched = a.found
-                    && ExpectedStateVerifier.matches(a.stateValue, want, mode: exp.match)
-                if !matched {
-                    let baseline = a.stateValue
-                    let tWait = nowNs()
-                    while msSince(tWait) < 120 {
-                        usleep(20_000)
-                        a = ExpectedStateVerifier.readPath(pid: pid, path: pre.path)
-                        if a.found && ExpectedStateVerifier.matches(a.stateValue, want, mode: exp.match) {
-                            matched = true
-                            break
-                        }
-                        if a.found && a.stateValue != baseline { break }
-                    }
-                    if !matched {
-                        let f = ExpectedStateVerifier.searchValue(pid: pid, expected: want, mode: exp.match)
-                        if f.found { elsewhere = f; matched = true }
-                    }
-                }
-                if !matched, exp.maxWaitMs > 120 {
-                    let (w, waited) = ExpectedStateVerifier.waitFor(
-                        pid: pid, path: pre.path, expected: want,
-                        mode: exp.match, timeoutMs: max(0, exp.maxWaitMs - 120))
-                    a = w
-                    if waited > 0 { out.via = out.via.isEmpty ? "ax-state" : out.via + "+ax-state" }
-                }
-                actual = a
-            } else if pre.found {
-                // 只给了「变了」类期望：读一次当前值作为 actual
-                actual = ExpectedStateVerifier.readPath(pid: pid, path: pre.path)
-            }
-            // 前置状态在投递前读过；若没读到，说明状态元素定位失败 → 如实标 inconclusive
-            if !pre.found { pre = ElementReadout(found: false) }
-            out.verifyReport = ExpectedStateVerifier.evaluate(
-                expectation: exp, pre: pre, actual: actual,
-                changed: out.changed, delivered: out.delivered,
-                failureReason: out.changed == false ? failureReasonFor(out) : "",
-                targetDesc: "\(options.appBundle)#\(windowId)@(\(Int(point.x)),\(Int(point.y)))",
-                actionDesc: "\(out.mode)\(out.escalated ? "(escalated)" : "")",
-                elsewhere: elsewhere)
-        }
+        out.verification = out.changed.map { $0 ? "changed" : "no_observable_change" } ?? "inconclusive"
+        let report = ExpectedStateVerifier.evaluate(
+            expectation: exp, pre: preState, actual: actual,
+            changed: out.changed, delivered: out.delivered, failureReason: out.failureReason,
+            targetDesc: "\(options.appBundle)#\(windowId)@\(point)",
+            actionDesc: "\(out.mode)\(out.escalated ? "(escalated)" : "")")
+        out.verifyReport = report
+        out.result = report.result.rawValue
+        out.ok = report.result.ok
+    } else {
+        out.ok = out.delivered
+        out.result = out.delivered ? "inconclusive" : "failure"
     }
     out.timing.verify = msSince(tMark)
-
-    // ---- ⑤ 裁决 ----
-    // v0.4.3：裁决权交给 ExpectedStateVerifier，四分类：
-    //   success / already_satisfied / failure / inconclusive
-    // 老的「变了就算成功、没变就算失败」只在没有显式期望时作为弱判据存在，
-    // 且「没变」现在给的是 inconclusive —— 因为幂等操作本来就该没变化。
-    if out.verifyReport == nil {
-        var pre = ElementReadout(found: false)
-        var actual = ElementReadout(found: false)
-        if let exp = options.expectation, preState?.found == true {
-            pre = preState!
-            actual = ExpectedStateVerifier.readPath(pid: pid, path: pre.path)
-        }
-        out.verifyReport = ExpectedStateVerifier.evaluate(
-            expectation: options.expectation ?? StateExpectation(),
-            pre: pre, actual: actual, changed: out.changed, delivered: out.delivered,
-            failureReason: out.changed == false ? failureReasonFor(out) : "",
-            targetDesc: "\(options.appBundle)#\(windowId)@(\(Int(point.x)),\(Int(point.y)))",
-            actionDesc: out.mode)
-    }
-    out.result = out.verifyReport?.result.rawValue ?? "inconclusive"
-    out.ok = out.verifyReport?.result.ok ?? false
     if !out.ok && out.failureReason.isEmpty {
-        out.failureReason = out.changed == false ? failureReasonFor(out)
-            : (out.delivered ? "verification_inconclusive" : "not_delivered")
+        out.failureReason = out.changed == false ? failureReasonFor(out) : "verification_inconclusive"
     }
 
     // ---- ⑥ 焦点自检：目标的 keyWindow 有没有被我们改掉 ----
     if options.trackFocus {
         out.focusAfter = FocusProbe.read(pid: pid)
-        if let b = out.focusBefore, let a = out.focusAfter, b.readable, a.readable {
-            out.targetFocusPreserved = (b.keyWindowId == a.keyWindowId)
-                && (b.focusedRole == a.focusedRole)
-                && (b.focusedIdentifier == a.focusedIdentifier)
+        if let before = out.focusBefore, let after = out.focusAfter,
+           before.readable, after.readable, before.keyWindowId != nil, after.keyWindowId != nil {
+            out.targetFocusPreserved = before.sameFocus(as: after)
+                && (!before.focusedIdentifier.isEmpty || before.focusedTitle == after.focusedTitle)
         }
     }
 
@@ -575,10 +448,16 @@ func performAgentAction(global point: CGPoint,
     }
 
     // ---- ⑥ 硬约束自检：有没有动到不该动的东西 ----
-    out.frontAfter = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-    let mouseAfter = CGEvent(source: nil)?.location ?? .zero
-    let moved = hypot(mouseAfter.x - mouseBefore.x, mouseAfter.y - mouseBefore.y)
-    let elapsedSec = out.timing.total > 0 ? out.timing.total / 1000 : 0.2
+    let frontAppAfter = NSWorkspace.shared.frontmostApplication
+    out.frontAfter = frontAppAfter?.bundleIdentifier ?? ""
+    let frontUnchanged = frontAppBefore.flatMap { before in
+        frontAppAfter.map { before.processIdentifier == $0.processIdentifier }
+    }
+    let mouseAfter = CGEvent(source: nil)?.location
+    let pointerUnchanged = mouseBefore.flatMap { before in
+        mouseAfter.map { hypot($0.x - before.x, $0.y - before.y) < 1.5 }
+    }
+    let elapsedSec = msSince(tStart) / 1000
 
     // 动作窗口内有没有**真实硬件**输入？
     // 有的话，「鼠标动了」「前台变了」都可能只是用户自己在动/在切 ——
@@ -592,15 +471,16 @@ func performAgentAction(global point: CGPoint,
 
     if userBusy {
         // 归属不明：不宣称「保持」，也不宣称「破坏」
-        out.frontAppPreserved = (out.frontBefore == out.frontAfter) ? true : nil
-        out.physicalCursorPreserved = moved < 1.5 ? true : nil
+        out.frontAppPreserved = frontUnchanged == true ? true : nil
+        out.physicalCursorPreserved = pointerUnchanged == true ? true : nil
     } else {
-        out.frontAppPreserved = (out.frontBefore == out.frontAfter)
-        out.physicalCursorPreserved = moved < 1.5
+        out.frontAppPreserved = frontUnchanged
+        out.physicalCursorPreserved = pointerUnchanged
     }
 
-    if options.showCursor {
-        _ = ghostFeedback(out.changed ?? true, out.changed == false ? "no change" : label)
+    if let ghostAction, out.cursorInfo["used"] as? Bool == true {
+        _ = ghostFeedback(out.ok, out.ok ? label : out.failureReason,
+                          action: ghostAction)
     }
     out.timing.total = msSince(tStart)
     return out
@@ -622,7 +502,7 @@ func failureReasonFor(_ out: ActionOutcome) -> String {
 //
 // 一次动作的输出必须是「可审计的事实」，而不是一句 ok。
 // 字段语义：
-//   delivered              事件有没有真的进目标进程
+//   delivered              事件已提交给目标 PID，或 AXPress 返回成功
 //   verified               UI 有没有真的变（null = 没要求验证）
 //   ok                     我的最终裁决 = verified，未验证时退化为 delivered
 //   method                 ax / targeted
@@ -656,7 +536,7 @@ func actionReport(_ o: ActionOutcome, windowId: CGWindowID, pid: pid_t,
         "physicalCursorPreserved": o.physicalCursorPreserved.map { $0 as Any } ?? NSNull(),
         "frontAppPreserved": o.frontAppPreserved.map { $0 as Any } ?? NSNull(),
         "userInputDuringAction": o.userInputDuringAction,
-        "pointerMoved": o.physicalCursorPreserved == false,
+        "pointerMoved": o.physicalCursorPreserved.map { !$0 as Any } ?? NSNull(),
         "result": o.result,                   // success / already_satisfied / failure / inconclusive
         "targetFocusPreserved": o.targetFocusPreserved.map { $0 as Any } ?? NSNull(),
         "timing": o.timing.dict()
@@ -669,36 +549,48 @@ func actionReport(_ o: ActionOutcome, windowId: CGWindowID, pid: pid_t,
 }
 
 // MARK: - 兼容别名（旧命令名）
-func ghostMove(_ p: CGPoint) { _ = ghostGoto(global: p, animated: false) }
+func ghostMove(_ p: CGPoint) { _ = ghostGoto(global: p, animated: false, action: GhostAction()) }
 func ghostClick(_ p: CGPoint, _ label: String) {
-    _ = ghostGoto(global: p, animated: false, label: label)
-    _ = ghostPress(label)
+    let action = GhostAction()
+    if ghostGoto(global: p, animated: false, label: label, action: action)?["ok"] as? Bool == true {
+        _ = ghostPress(label, action: action)
+    }
 }
 
 // MARK: - 按坐标在目标应用内找可 AX 按下的元素
 //
 // 系统级 hit-test 返回「该点最上层」的元素，遮挡时会返回遮挡者的元素。
 // 后台点击必须**在目标应用自己的树里**找。
-func findPressableElement(pid: pid_t, at point: CGPoint) -> AXUIElement? {
-    var best: (el: AXUIElement, area: CGFloat)? = nil
+private func pressableArea(_ element: AXUIElement, at point: CGPoint) -> CGFloat? {
+    guard let position = axPoint(element, kAXPositionAttribute),
+          let size = axSize(element, kAXSizeAttribute),
+          size.width > 0, size.height > 0, CGRect(origin: position, size: size).contains(point),
+          (axAttr(element, kAXEnabledAttribute) as? Bool) != false,
+          axActions(element).contains(kAXPressAction as String) else { return nil }
+    return size.width * size.height
+}
+
+private func isPressableElement(_ element: AXUIElement, at point: CGPoint) -> Bool {
+    pressableArea(element, at: point) != nil
+}
+
+func findPressableElement(pid: pid_t, at point: CGPoint, windowId: CGWindowID) -> AXUIElement? {
+    guard let root = axWindowElement(pid: pid, windowID: windowId) else { return nil }
+    var best: (element: AXUIElement, area: CGFloat)?
     var visited = 0
-    func visit(_ el: AXUIElement, _ depth: Int) {
-        if visited > 4000 || depth > 16 { return }
+    func visit(_ element: AXUIElement, depth: Int) {
+        guard visited < 4000, depth <= 16, axPid(element) == pid else { return }
         visited += 1
-        if let pos = axPoint(el, kAXPositionAttribute), let size = axSize(el, kAXSizeAttribute) {
-            let rect = CGRect(origin: pos, size: size)
-            if rect.contains(point), size.width > 0, size.height > 0 {
-                let acts = axActions(el)
-                if acts.contains(kAXPressAction as String) || acts.contains("AXConfirm") {
-                    let area = size.width * size.height
-                    if best == nil || area < best!.area { best = (el, area) }
-                }
-            }
+        if depth > 0, axStr(element, kAXRoleAttribute) == (kAXWindowRole as String) { return }
+        if let area = pressableArea(element, at: point),
+           area < (best?.area ?? .infinity),
+           elementBelongsToAXWindow(element, pid: pid, windowID: windowId) {
+            best = (element, area)
         }
-        for k in axChildren(el) { visit(k, depth + 1) }
+        for child in axChildren(element) { visit(child, depth: depth + 1) }
     }
-    visit(appElement(pid), 0)
-    return best?.el
+    visit(root, depth: 0)
+    return best?.element
 }
 
 // MARK: - 可见性查询命令（`wbcu vis`）
@@ -734,88 +626,61 @@ func cmdVis(_ args: Args) {
 func cmdGhost(_ args: Args) {
     gJSONMode = args.flag("json")
     let sub = args.positional.first ?? "status"
+    let socket = GhostEndpoint.current.socketPath
     switch sub {
     case "daemon":
-        runGhostDaemon()
-        exit(0)
+        exit(runGhostDaemon())
     case "start":
-        ensureGhostDaemon()
-        emitText("✅ Agent Cursor 已就绪 (\(GHOST_SOCK_PATH))")
-        exit(0)
+        guard ensureGhostDaemon() else { emitError("ghost_unavailable", "无法启动非激活光标辅助程序") }
+        if gJSONMode { emit(["ok": true, "alive": true, "socket": socket]) }
+        else { emitText("✅ Agent Cursor 已就绪 (\(socket))") }
     case "move", "goto":
-        // 支持窗口锚定模式：--window <id> --localX --localY
-        // （锚定才是生产路径；之前 CLI 只暴露全局模式，测试想验锚定行为只能绕道 act）
-        var r: [String: Any]? = nil
-        if let wid = args.int("window"), wid > 0,
-           let lx = args.dbl("localX"), let ly = args.dbl("localY") {
-            let p = pidForWindow(CGWindowID(wid)) ?? 0
-            r = ghostGoto(window: CGWindowID(wid), local: CGPoint(x: lx, y: ly),
-                          animated: args.flag("animate"), label: args.str("label") ?? "",
-                          pid: p)
+        let response: [String: Any]?
+        if let wid = args.int("window"), let window = CGWindowID(exactly: wid), window > 0,
+           let x = args.dbl("localX"), let y = args.dbl("localY") {
+            response = ghostGoto(window: window, local: CGPoint(x: x, y: y),
+                                 animated: args.flag("animate"), label: args.str("label") ?? "",
+                                 pid: pidForWindow(window) ?? 0)
         } else {
-            r = ghostGoto(global: CGPoint(x: args.dbl("x") ?? 0, y: args.dbl("y") ?? 0),
-                          animated: args.flag("animate"), label: args.str("label") ?? "")
+            response = ghostGoto(global: CGPoint(x: args.dbl("x") ?? 0, y: args.dbl("y") ?? 0),
+                                 animated: args.flag("animate"), label: args.str("label") ?? "")
         }
-        if gJSONMode { emit(r ?? ["ok": false]) } else { emitText("✅ cursor → (\(args.dbl("x") ?? 0), \(args.dbl("y") ?? 0))") }
-        exit(0)
-    case "click":
-        _ = ghostPress(args.str("label") ?? "click")
-        if gJSONMode { emit(["ok": true]) } else { emitText("✅ cursor press") }
-        exit(0)
-    case "feedback":
+        guard let response, response["ok"] as? Bool == true else {
+            emitError("ghost_unavailable", "光标移动未完成")
+        }
+        if gJSONMode { emit(response) } else { emitText("✅ cursor moved") }
+    case "click", "feedback":
         let ok = args.str("ok") != "0" && !args.flag("fail")
-        _ = ghostFeedback(ok, args.str("label") ?? "")
-        if gJSONMode { emit(["ok": true]) } else { emitText(ok ? "✅ feedback ok" : "✅ feedback fail") }
-        exit(0)
+        let response = sub == "click" ? ghostPress(args.str("label") ?? "click")
+            : ghostFeedback(ok, args.str("label") ?? "")
+        guard response?["ok"] as? Bool == true else {
+            emitError("ghost_unavailable", "没有可接收该动作的手动光标")
+        }
+        if gJSONMode { emit(["ok": true]) }
+        else { emitText(sub == "click" ? "✅ cursor press" : "✅ feedback \(ok ? "ok" : "fail")") }
     case "hide":
-        ghostHide()
-        if gJSONMode { emit(["ok": true]) } else { emitText("✅ cursor hidden") }
-        exit(0)
+        let hidden = ghostCall(["op": "hide"])?["shown"] as? Bool == false
+            || withGhostLaunchLock { ghostDaemonStopped($0, wait: false) } == true
+        if gJSONMode { emit(["ok": hidden, "cursorHidden": hidden]) }
+        else { emitText(hidden ? "✅ cursor hidden" : "❌ 无法确认光标已隐藏") }
+        exit(hidden ? 0 : 1)
     case "stop":
-        // 停止必须是「可验证的停止」。
-        // 旧实现发完 quit 就删 socket 并打印「已停止」—— 实测进程还活着（比如卡在启动中），
-        // 于是测试报「残留」、而命令说成功。这就是典型的假装成功。
-        let pidBefore = ghostDaemonPid()
-        _ = ghostCall(["op": "quit"], timeoutMs: 500)
-        try? FileManager.default.removeItem(atPath: GHOST_SOCK_PATH)
-
-        // 最多等 1.5s 让它自己退
-        var alive = pidBefore.map { kill($0, 0) == 0 } ?? false
-        var waited = 0.0
-        while alive && waited < 1.5 {
-            usleep(100_000); waited += 0.1
-            if let p = pidBefore { alive = kill(p, 0) == 0 } else { alive = false }
-        }
-        // 还不退就 TERM，再不行 KILL
-        var escalated = ""
-        if alive, let p = pidBefore {
-            kill(p, SIGTERM); escalated = "SIGTERM"
-            waited = 0
-            while kill(p, 0) == 0 && waited < 1.5 { usleep(100_000); waited += 0.1 }
-        }
-        if let p = pidBefore, kill(p, 0) == 0 {
-            kill(p, SIGKILL); escalated = "SIGKILL"
-            usleep(300_000)
-        }
-        let stillAlive = pidBefore.map { kill($0, 0) == 0 } ?? false
-        try? FileManager.default.removeItem(atPath: ghostPidPath())
-
-        if gJSONMode {
-            emit(["ok": !stillAlive, "pid": Int(pidBefore ?? 0), "stopped": !stillAlive,
-                  "escalated": escalated, "socketRemoved": !FileManager.default.fileExists(atPath: GHOST_SOCK_PATH)])
-        } else if stillAlive {
-            emitText("❌ daemon 未退出（pid \(pidBefore ?? 0)），已尝试 \(escalated.isEmpty ? "quit" : escalated)")
-        } else {
-            emitText("✅ Agent Cursor daemon 已停止" + (escalated.isEmpty ? "" : "（\(escalated)）"))
-        }
-        exit(stillAlive ? 1 : 0)
+        let result = stopGhostDaemon()
+        let stopped = result["stopped"] as? Bool == true
+        if gJSONMode { emit(result) }
+        else { emitText(stopped ? "✅ Agent Cursor daemon 已停止" : "❌ 无法确认光标辅助程序已退出") }
+        exit(stopped ? 0 : 1)
     default:
-        let st = ghostCall(["op": "state"], timeoutMs: 400)
-        if gJSONMode { emit(st ?? ["ok": true, "alive": ghostDaemonAlive()]) }
-        else if let s = st { emitText("cursor: \(s)") }
-        else { emitText("Agent Cursor daemon: \(ghostDaemonAlive() ? "运行中" : "未启动")") }
-        exit(0)
+        if var state = ghostCall(["op": "state"], timeoutMs: 400) {
+            state["alive"] = true
+            state["socket"] = socket
+            if gJSONMode { emit(state) } else { emitText("cursor: \(state)") }
+        } else {
+            if gJSONMode { emit(["ok": true, "alive": false, "socket": socket]) }
+            else { emitText("Agent Cursor daemon: 无应答") }
+        }
     }
+    exit(0)
 }
 
 // MARK: - 一站式动作命令
@@ -823,23 +688,16 @@ func cmdAct(_ args: Args) {
     gJSONMode = args.flag("json")
     gPretty = args.flag("pretty")
     let p = mousePointFromArgs(args)
-    var (pid, wid) = inputTarget(args)
+    let (pid, wid) = inputTarget(args)
     let label = args.str("label") ?? "click"
     let showCursor = !args.flag("no-ghost")
     let verify = !args.flag("no-verify")
     let allowAX = (args.str("mode") ?? "auto") != "targeted"
 
-    var winFrame: CGRect? = nil
-    let allWins = listCGWindows(onScreenOnly: false)
-    if let w = wid, let rec = allWins.first(where: { $0.id == w }) {
-        winFrame = rec.bounds; pid = rec.pid
-    } else if let pd = pid, let best = allWins.filter({ $0.pid == pd && $0.bounds.contains(p) })
-        .min(by: { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }) {
-        wid = best.id; winFrame = best.bounds
-    }
-    guard let pd = pid, let w = wid, let f = winFrame else {
+    guard let window = inputWindow(pid: pid, windowId: wid, containing: p) else {
         fail("找不到目标窗口：用 --window <id> 或 --app <bundleId>", code: 5)
     }
+    let (pd, w, f) = (window.pid, window.id, window.bounds)
     enforceGuard(pid: pd, action: "act")
 
     var opts = ActionOptions()

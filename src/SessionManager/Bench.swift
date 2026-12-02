@@ -14,11 +14,17 @@ private func selfExecutablePath() -> String {
 
 /// 跑一条 wbcu 子命令并解析它的 JSON 输出
 @discardableResult
-private func runChildJSON(_ argv: [String]) -> (json: [String: Any]?, wallMs: Double, stderr: String) {
+private func runChildJSON(_ argv: [String], experienceDirectory: URL? = nil)
+    -> (json: [String: Any]?, wallMs: Double, stderr: String) {
     let t0 = nowNs()
     let p = Process()
     p.executableURL = URL(fileURLWithPath: selfExecutablePath())
     p.arguments = argv
+    if let experienceDirectory {
+        var environment = ProcessInfo.processInfo.environment
+        environment["WBCU_EXPERIENCE_DIR"] = experienceDirectory.path
+        p.environment = environment
+    }
     let outPipe = Pipe(), errPipe = Pipe()
     p.standardOutput = outPipe
     p.standardError = errPipe
@@ -47,17 +53,13 @@ func cmdBench(_ args: Args) {
     }
     enforceGuard(pid: runApp.processIdentifier, action: "bench")
 
-    if args.flag("cold") {
-        var db = expLoad()
-        db.apps.removeValue(forKey: app)
-        expSave(db)
-        perfReset()
-        if !gJSONMode { print("已清空 \(app) 的经验与性能日志（Cold Start）") }
-    }
+    let coldDirectory = args.flag("cold")
+        ? FileManager.default.temporaryDirectory.appendingPathComponent("wbcu-bench-\(UUID().uuidString)")
+        : nil
+    if coldDirectory != nil && !gJSONMode { print("本次基准测试使用独立的空经验库") }
 
     // 基线：真实鼠标、前台、以及「距上次用户输入多久」
     // 没有这一项，用户中途动鼠标就会被误判成引擎干扰
-    let idleBefore = secondsSinceLastUserInput()
     let benchStart = nowNs()
     let mouseBefore = currentMousePoint()
     let frontBefore = frontmostAppInfo()["bundleId"] as? String ?? ""
@@ -69,7 +71,24 @@ func cmdBench(_ args: Args) {
     }
     if !gJSONMode { print("会话 \(sid)  目标 \(app)  \(iters) 轮 × 5 次点击\n") }
 
-    let workflow = ["全部清除", "7", "加", "8", "等于"]
+    let workflow: [(identifiers: [String], expected: String?)] = [
+        (["Clear", "AllClear"], "0"), (["Seven"], "7"), (["Add"], nil), (["Eight"], "7+8"), (["Equals"], "15")
+    ]
+    func performStep(_ step: (identifiers: [String], expected: String?))
+        -> (json: [String: Any]?, wallMs: Double, stderr: String) {
+        var wallMs = 0.0
+        var result: (json: [String: Any]?, wallMs: Double, stderr: String) = (nil, 0, "")
+        for id in step.identifiers {
+            var arguments = ["session", "click", "--id", sid, "--identifier", id, "--json",
+                             "--ghost-mode", cursorMode]
+            if let expected = step.expected { arguments += ["--expect", expected, "--expect-el", "role:AXStaticText"] }
+            if !showGhost { arguments.append("--no-ghost") }
+            result = runChildJSON(arguments, experienceDirectory: coldDirectory)
+            wallMs += result.wallMs
+            if result.json?["error"] as? String != "no_pressable_element" { break }
+        }
+        return (result.json, wallMs, result.stderr)
+    }
     var engineMs: [Double] = []
     var wallMs: [Double] = []
     var expCounts: [String: Int] = [:]
@@ -77,12 +96,9 @@ func cmdBench(_ args: Args) {
     var viaCounts: [String: Int] = [:]
 
     for round in 1...iters {
-        for label in workflow {
+        for step in workflow {
             actions += 1
-            let r = runChildJSON(["session", "click", "--id", sid, "--text", label,
-                                  "--exact", "--label", label, "--json",
-                                  "--ghost-mode", cursorMode]
-                                 + (showGhost ? [] : ["--no-ghost"]))
+            let r = performStep(step)
             wallMs.append(r.wallMs)
             if let j = r.json {
                 let t = (j["timing"] as? [String: Any])?["totalMs"] as? Double ?? r.wallMs
@@ -110,13 +126,11 @@ func cmdBench(_ args: Args) {
                          round, matched ? "15 ✅" : "异常 ❌",
                          engineMs.suffix(5).reduce(0, +) / 5))
         }
-        // 复位，让下一轮从同一状态开始
-        _ = runChildJSON(["session", "click", "--id", sid, "--text", "全部清除",
-                          "--exact", "--json", "--no-verify", "--ghost-mode", "fast"]
-                         + (showGhost ? [] : ["--no-ghost"]))
+
     }
 
     _ = runChildJSON(["session", "end", "--id", sid, "--json"])
+    if let coldDirectory { try? FileManager.default.removeItem(at: coldDirectory) }
 
     let mouseAfter = currentMousePoint()
     let frontAfter = frontmostAppInfo()["bundleId"] as? String ?? ""

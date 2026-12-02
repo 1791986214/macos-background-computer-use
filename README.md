@@ -6,7 +6,7 @@
 
 WorkBuddy 的第三只手 —— 持续感知、精准操作、后台执行、经验学习。
 
-<sub>macOS v0.6.6 · Windows v0.6.6　│　Native desktop automation for agents</sub>
+<sub>macOS v0.6.8 · Windows 引擎见下方验收表　│　Native desktop automation for agents</sub>
 
 </div>
 
@@ -110,9 +110,9 @@ macOS 侧不拆分轻量客户端与常驻进程：引擎随命令启动，覆�
 
 | 项目 | 版本 | 说明 |
 |---|---|---|
-| 可下载的预发布包 | `v0.6.6-rc1`（引擎 0.6.5） | 下面的 npm / PowerShell 命令装的就是它 |
+| 上一版可下载预发布包 | `v0.6.6-rc1`（引擎 0.6.5） | 下面的 npm / PowerShell 命令装的就是它 |
 | npm 安装包 | `workbuddy-third-hand@0.6.6` | 与引擎同版本，不再错位 |
-| 源码 / 真机验收版本 | `v0.6.6` | 就是这个包：含 `wbcuf`、帧身份、Worker opt-in |
+| Mac 源码与实机验收 | `0.6.8` | 目标窗口、光标及两层本地记忆已在合成控件实测。[查看验收](docs/mac-0.6.8-acceptance.md) |
 
 `wbcu version` 显示引擎版本，与 npm 包版本不必然相同 —— 这两个号不用对齐。
 

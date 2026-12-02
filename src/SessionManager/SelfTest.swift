@@ -225,6 +225,52 @@ func cmdSelfTest(_ args: Args) {
           || true)  // 实现里会 trim，这里只记录行为
     check("not_equals 反向", ExpectedStateVerifier.matches("8", "7", mode: "not_equals"))
 
+    say("\n[11] 期望状态误验收反例")
+    let stale = ElementReadout(found: true, path: [1], role: "AXStaticText", value: "7")
+    func scopeResult(_ before: ElementReadout, _ after: ElementReadout, _ expect: StateExpectation,
+                     delivered: Bool = true) -> VerifyReport {
+        ExpectedStateVerifier.evaluate(expectation: expect, pre: before, actual: after,
+                                       changed: true, delivered: delivered, failureReason: "",
+                                       targetDesc: "t", actionDesc: "a")
+    }
+    check("其他路径的预期值不会通过", scopeResult(pre("0"), stale, ep).result == .inconclusive)
+    check("投递未确认不能靠值变化通过", scopeResult(pre("0"), act("7"), ep, delivered: false).result == .failure)
+    check("没有可信前读不能靠值通过", scopeResult(none, act("7"), ep).result == .inconclusive)
+    let noChange = StateExpectation.parse(match: "not_changed", value: "", hint: "path:0")
+    check("not_changed 拒绝值变动", scopeResult(pre("0"), act("7"), noChange).result == .failure)
+    check("not_changed 通过时不声称点击已消费", scopeResult(pre("0"), act("0"), noChange).clickConsumed == "unproven")
+    check("指纹变化不声称已消费", r6.clickConsumed == "unproven")
+    let original = ElementReadout(found: true, path: [0], role: "AXStaticText", title: "caption", value: "7", hasValue: true)
+    let empty = ElementReadout(found: true, path: [0], role: "AXStaticText", title: "caption", value: "", hasValue: true)
+    let missingValue = ElementReadout(found: true, path: [0], role: "AXStaticText", title: "7")
+    let wantEmpty = StateExpectation.parse(match: "equals", value: "", hint: "path:0")
+    check("显式空值可验证，不折回标题", scopeResult(original, empty, wantEmpty).result == .success)
+    check("值通道消失时不能用标题代替", scopeResult(original, missingValue, ep).result == .inconclusive)
+    say("\n[12] 定向投递窗口隔离")
+    let regressionFrame = CGRect(x: 10, y: 10, width: 100, height: 100)
+    let target = CGWin(id: 1, pid: 42, owner: "target", name: "", layer: 0, alpha: 1, bounds: regressionFrame, onScreen: true)
+    let sibling = CGWin(id: 2, pid: 42, owner: "target", name: "", layer: 0, alpha: 1, bounds: regressionFrame, onScreen: true)
+    let other = CGWin(id: 3, pid: 43, owner: "other", name: "", layer: 0, alpha: 1, bounds: regressionFrame, onScreen: true)
+    func route(_ windows: [CGWin], isFront: Bool = false, focus: UInt32? = nil,
+               point: CGPoint = CGPoint(x: 30, y: 30)) -> Bool {
+        allowsTargetedMouseDispatch(windowID: 1, frame: regressionFrame, points: [point], windows: windows,
+                                   isFrontApp: isFront, focused: focus)
+    }
+    check("后台单窗口保留定向路由", route([target]))
+    check("其他进程覆盖不当作同进程冲突", route([other, target]))
+    check("同进程重叠窗口拒绝模糊路由", !route([target, sibling]))
+    check("前台同进程焦点在别窗时拒绝原始鼠标", !route([target], isFront: true, focus: 2))
+    check("目标已关拒绝原始鼠标", !route([other]))
+    check("窗口外点拒绝原始鼠标", !route([target], point: CGPoint(x: 200, y: 20)))
+    let absentWindow = walkAX(pid: getpid(), maxDepth: 2, maxNodes: 30,
+                              includeActions: false, windowID: UInt32.max)
+    check("目标窗口未找到返回空树，不遍历应用", absentWindow.items.isEmpty)
+    let absentFingerprint = axFingerprint(pid: getpid(), windowID: UInt32.max)
+    check("窗口不可读无法作为指纹证据", absentFingerprint.nodes == 0 && absentFingerprint.hash.isEmpty)
+
+    check("仅移除数值千分位逗号", ExpectedStateVerifier.matches("−1,000.50", "−1000.50", mode: "equals"))
+    check("普通文本中的逗号仍是匹配条件", !ExpectedStateVerifier.matches("a,b", "ab", mode: "equals"))
+
     // ---------- 汇总 ----------
     let total = gPass + gFail
     if gJSONMode {

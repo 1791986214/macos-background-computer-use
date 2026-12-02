@@ -1,4 +1,4 @@
-# Third Hand v0.5.1 — 安装说明（先读我）
+# Third Hand · Mac 完整包安装说明
 
 给 WorkBuddy 的「第三只手」：在**不抢你的鼠标、不切换你的前台**的前提下，让 AI 操作另一个 Mac 应用，
 而且每一步都读值验证（不是「命令返回 0 就报成功」）。
@@ -14,10 +14,7 @@
 
 **要求**：macOS 14+，**Apple Silicon（arm64）**。Intel 机器这个二进制跑不了，需要自己编译。
 
-> ⚠️ **Windows 完全用不了**，而且不是「重新编译」能解决的：它依赖的 Accessibility /
-> ScreenCaptureKit / CGEvent 在 Windows 上不存在。Windows 请用 WorkBuddy 自带的
-> Computer Use，或 PowerShell+UIA / pywinauto。详见 `docs/windows-feasibility.md`。
-
+Windows 使用项目的独立 Windows 引擎和交付包。
 ---
 
 ## 二、安装（三步，1 分钟）
@@ -35,8 +32,16 @@ chmod +x install.command
 ./install.command
 ```
 
-脚本做四件事：装二进制到 `~/.local/bin/wbcu`、装覆盖层、装技能、
-最后自动跑 `wbcu doctor` 自检。
+脚本安装 `~/.local/bin/wbcu`、覆盖层、WorkBuddy 技能和三个 Python 工具，随后运行 `wbcu doctor`。
+Python 工具需要 Python 3.9+，可从任意目录运行。
+
+```bash
+"$HOME/.local/bin/wbcu-discover"
+"$HOME/.local/bin/wbcu-textutil" extract './来稿.rtf' --json
+"$HOME/.local/bin/wbcu-workflow" --help
+```
+
+工具用法见 `~/.local/share/wbcu/docs/office-harness.md` 和 `~/.local/share/wbcu/docs/workflow-memory.md`。
 
 ### 第 2 步：给权限
 
@@ -69,8 +74,8 @@ wbcu guard --app com.apple.finder --allow        # 访达
 export PATH="$HOME/.local/bin:$PATH"
 
 wbcu doctor          # 应该看到「结论：一致，可直接用」
-wbcu selftest        # 53 项纯逻辑自检
-wbcu version         # 0.5.1
+wbcu selftest        # 纯逻辑自检
+wbcu version         # 检查当前引擎版本
 ```
 
 跑一次真实后台操作（前台不会变）：
@@ -126,7 +131,7 @@ A：`wbcu trace start` → 跑任务 → `wbcu trace report`。
 **Q：卸载？**
 A：
 ```bash
-rm -f ~/.local/bin/wbcu ~/.local/bin/wbcu-mcp
+rm -f ~/.local/bin/wbcu{,-mcp,-discover,-textutil,-workflow}
 rm -rf ~/.local/share/wbcu ~/.workbuddy/skills/workbuddy-third-hand ~/.wbcu
 ```
 
@@ -136,9 +141,6 @@ rm -rf ~/.local/share/wbcu ~/.workbuddy/skills/workbuddy-third-hand ~/.wbcu
 
 | 项 | 值 |
 |---|---|
-| 引擎 / 技能 | v0.5.1 |
-| 构建日期 | 2026-11-16 |
+| 引擎 / 技能 / 覆盖层 | 随同一版本打包 |
 | 架构 | arm64（Apple Silicon） |
 | 仓库 | github.com/1791986214/macos-background-computer-use |
-
-更新记录见技能正文第八节。

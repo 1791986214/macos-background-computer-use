@@ -1,5 +1,11 @@
 # 变更记录
 
+## [Unreleased] 0.6.8
+
+- macOS 会话绑定 PID 和窗口，显式 `session rebind --id ... --window ...` 才会改绑。后台输入按窗口查找与验证结果；无法确认消费的 AXPress 不再重试。
+- 本机元素经验仅保存经同窗口状态转变确认的结构。工作流记忆支持参数槽与逐步前后条件，办公 Harness 通过 textutil 回读输出。
+- Ghost 协议 v2 识别动作和会话所有者。MCP 断连只清理自己建立的会话。实机证据见 [Mac 验收](docs/mac-0.6.8-acceptance.md)。
+
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循语义化版本。
 

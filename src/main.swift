@@ -1,7 +1,7 @@
 import Foundation
 import AppKit
 
-let VERSION = "0.6.7"
+let VERSION = "0.6.8"
 
 func usage() {
     print("""
@@ -12,16 +12,18 @@ func usage() {
       wbcu session list | state --id SID | end --id SID [--all]
       wbcu session capture --id SID [--out f.png] [--max-width 1200]
       wbcu session inspect --id SID [--max 200] [--depth 12]
-      wbcu session click   --id SID (--x X --y Y | --element N | --text "保存")
+      wbcu session click   --id SID (--x X --y Y | --element N | --identifier I | --text "保存")
                            [--exact] [--label 文案] [--no-ghost] [--no-verify]
                            [--ghost-mode fast|normal|demo] [--no-experience]
+                           [--expect VALUE --expect-el SELECTOR]
       wbcu session type    --id SID --text "内容" [--element N]
       wbcu session key     --id SID --combo "cmd+a"
       wbcu session cursor  --id SID --x 100 --y 80 [--animate] [--label 点这里]
       wbcu session verify  --id SID [--expect "15"]
 
     经验与性能（Third Hand 2.0）
-      wbcu experience list|stats|clear [--app X]   应用经验库（AX 路径 + 观测元素）
+      wbcu experience list|stats [--app X]        已验证的 AX 定位经验
+      wbcu experience clear [--app X|--all|--legacy]
       wbcu bench --app X [--iters 5] [--cold]      基准测试：P50/P95、命中率、成功率和零干扰
       wbcu perf stats|reset                        按冷启动/命中分组对比延迟
 

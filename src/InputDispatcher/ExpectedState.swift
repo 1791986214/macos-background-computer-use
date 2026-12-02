@@ -70,9 +70,11 @@ struct ElementReadout {
     var title = ""
     var value = ""
     var elapsedMs = 0
+    var element: AXUIElement? = nil
+    var hasValue = false
 
     /// 用于比较的「状态值」：优先 value，其次 title，再其次 desc
-    var stateValue: String { value.isEmpty ? title : value }
+    var stateValue: String { hasValue || !value.isEmpty ? value : title }
 
     var dict: [String: Any] {
         ["found": found, "role": role, "identifier": identifier,
@@ -117,90 +119,85 @@ enum ExpectedStateVerifier {
 
     /// 用 hint 在目标进程的 AX 树里找「状态元素」
     /// hint 形式：id:xxx / role:xxx / text:xxx / path:0,1,7（也给 index 用 idx:7）
-    static func locate(pid: pid_t, hint: String?, snapshot: AXSnapshot? = nil) -> (ElementReadout, AXSnapshot) {
-        let snap = snapshot ?? walkAX(pid: pid, maxDepth: 16, maxNodes: 2000,
-                                      includeActions: false, skipMenuBar: true)
-        guard let h = hint, !h.isEmpty else {
-            return (ElementReadout(found: false, elapsedMs: snap.elapsedMs), snap)
-        }
-        let parts = h.split(separator: ":", maxSplits: 1).map(String.init)
+    static func locate(pid: pid_t, hint: String?, windowID: CGWindowID? = nil) -> ElementReadout {
+        guard let hint, !hint.isEmpty else { return ElementReadout() }
+        let snapshot = walkAX(pid: pid, maxDepth: 16, maxNodes: 2000,
+                              includeActions: false, skipMenuBar: true, windowID: windowID)
+        let parts = hint.split(separator: ":", maxSplits: 1).map(String.init)
         let kind = parts.count == 2 ? parts[0] : ""
-        let arg = parts.count == 2 ? parts[1] : h
+        let arg = parts.count == 2 ? parts[1] : hint
 
-        // 支持 `role:AXStaticText[1]` 这种下标写法。
-        // 为什么必须有：计算器窗口里有两个 AXStaticText —— 上面是表达式行、下面是结果行。
-        // 不写下标就永远读表达式行，于是「按了等号却说没变化」，且看起来像引擎的错。
-        var nth = 0
-        var argClean = arg
-        if let r = arg.range(of: #"\[[0-9]+\]$"#, options: .regularExpression) {
-            nth = Int(arg[r].dropFirst().dropLast()) ?? 0
-            argClean = String(arg[arg.startIndex..<r.lowerBound])
-        }
-
-        var hit: AXItem? = nil
+        let candidates: [AXItem]
         switch kind {
         case "id":
-            hit = snap.items.first { $0.identifier == argClean && !$0.role.isEmpty }
+            candidates = snapshot.items.filter { $0.identifier == arg }
         case "role":
-            // 同一 role 可能有多个。不写下标时保持老行为（优先有值的那个）；
-            // 写了下标就是**树序位置**，不再先过滤空值 ——
-            // 否则「表达式行为空」时下标 1 会越界，表现为「读不到状态」。
-            let cands = snap.items.filter { $0.role == argClean }
-            if nth == 0 {
-                hit = cands.first { !$0.value.isEmpty } ?? cands.first
+            if let range = arg.range(of: #"\[[0-9]+\]$"#, options: .regularExpression),
+               let nth = Int(arg[range].dropFirst().dropLast()) {
+                let role = String(arg[..<range.lowerBound])
+                let matches = snapshot.items.filter { $0.role == role }
+                candidates = matches.indices.contains(nth) ? [matches[nth]] : []
             } else {
-                hit = nth < cands.count ? cands[nth] : nil
+                candidates = snapshot.items.filter { $0.role == arg }
             }
         case "text":
-            hit = snap.items.first { $0.title.contains(arg) || $0.value.contains(arg) }
+            candidates = snapshot.items.filter { $0.title == arg || $0.value == arg }
         case "path":
-            let nums = arg.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-            hit = snap.items.first { $0.path == nums }
+            let components = arg.split(separator: ",", omittingEmptySubsequences: false)
+            let path = components.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            guard path.count == components.count else { return ElementReadout() }
+            candidates = snapshot.items.filter { $0.path == path }
         case "idx":
-            if let i = Int(arg) { hit = snap.items.first { $0.index == i } }
+            guard let index = Int(arg) else { return ElementReadout() }
+            candidates = snapshot.items.filter { $0.index == index }
         default:
-            hit = snap.items.first { $0.identifier == h && !$0.role.isEmpty }
-                ?? snap.items.first { $0.role == h }
+            candidates = snapshot.items.filter { $0.identifier == hint || $0.role == hint }
         }
-        guard let it = hit else {
-            return (ElementReadout(found: false, elapsedMs: snap.elapsedMs), snap)
+
+        let elementByPosition = kind == "path" || kind == "idx"
+        guard (!snapshot.truncated || elementByPosition), candidates.count == 1,
+              let item = candidates.first else {
+            return ElementReadout(elapsedMs: snapshot.elapsedMs)
         }
-        let r = ElementReadout(found: true, path: it.path, role: it.role,
-                               identifier: it.identifier, title: it.title,
-                               value: it.value, elapsedMs: snap.elapsedMs)
-        return (r, snap)
+        var readout = readPath(pid: pid, path: item.path, windowID: windowID)
+        guard readout.role == item.role, readout.identifier == item.identifier else {
+            return ElementReadout(elapsedMs: snapshot.elapsedMs)
+        }
+        readout.elapsedMs = snapshot.elapsedMs
+        return readout
     }
 
-    /// 在整个窗口里找「值为期望值」的元素。
-    ///
-    /// 为什么需要它：有些应用的「结果」不是固定元素，而是按下动作后才出现的新元素。
-    /// 实测（macOS 26.6 计算器）：平时只有一个 AXStaticText（当前输入），
-    /// 按下等号后变成两个 —— 上面是表达式 `125×8`、下面是结果 `1,000`，
-    /// 而 `role:AXStaticText` 默认读到的是上面那个表达式行。
-    /// 于是「明明算对了」被判成 failure。这种情况下按值搜一次，比下标猜位更可靠。
-    ///
-    /// 只在主判据不匹配时才调用（失败路径），正常成功路径不付这个成本。
-    static func searchValue(pid: pid_t, expected: String, mode: String) -> ElementReadout {
-        let snap = walkAX(pid: pid, maxDepth: 16, maxNodes: 2000,
-                          includeActions: false, skipMenuBar: true)
-        guard let it = snap.items.first(where: {
-            !$0.value.isEmpty && matches($0.value, expected, mode: mode)
-        }) else {
-            return ElementReadout(found: false, elapsedMs: snap.elapsedMs)
-        }
-        return ElementReadout(found: true, path: it.path, role: it.role,
-                              identifier: it.identifier, title: it.title, value: it.value,
-                              elapsedMs: snap.elapsedMs)
+    static func readPath(pid: pid_t, path: [Int], windowID: CGWindowID? = nil) -> ElementReadout {
+        guard let element = elementAt(pid: pid, path: path, windowID: windowID),
+              let role = axStr(element, kAXRoleAttribute) else { return ElementReadout() }
+        let raw = axAttr(element, kAXValueAttribute)
+        let value = (raw as? String) ?? (raw as? NSNumber)?.stringValue
+        let title = axStr(element, kAXTitleAttribute)
+        guard value != nil || title != nil else { return ElementReadout() }
+        return ElementReadout(found: true, path: path, role: role,
+                              identifier: axStr(element, "AXIdentifier") ?? "",
+                              title: title ?? "", value: value ?? "",
+                              element: element, hasValue: value != nil)
     }
 
-    /// 只读一次状态（不建整树，走 path 回查，快）
-    static func readPath(pid: pid_t, path: [Int]) -> ElementReadout {
-        guard let el = elementAt(pid: pid, path: path) else { return ElementReadout(found: false) }
-        return ElementReadout(found: true, path: path,
-                              role: axStr(el, kAXRoleAttribute) ?? "",
-                              identifier: axStr(el, "AXIdentifier") ?? "",
-                              title: axStr(el, kAXTitleAttribute) ?? "",
-                              value: axStr(el, kAXValueAttribute) ?? "")
+    static func sameStateElement(_ before: ElementReadout, _ after: ElementReadout) -> Bool {
+        guard before.found, after.found, before.path == after.path,
+              before.role == after.role, before.identifier == after.identifier,
+              before.hasValue == after.hasValue else { return false }
+        if let original = before.element, let current = after.element {
+            return CFEqual(original, current)
+        }
+        return before.element == nil && after.element == nil
+    }
+
+    static func stateChanged(_ before: ElementReadout, _ after: ElementReadout,
+                             mode: String) -> Bool? {
+        guard sameStateElement(before, after) else { return nil }
+        if mode == "strict" {
+            return before.stateValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                != after.stateValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return normalize(before.stateValue) != normalize(after.stateValue)
     }
 
     // MARK: - 判定
@@ -209,9 +206,7 @@ enum ExpectedStateVerifier {
     /// 实测（macOS 26.6 计算器）：显示 "7,778" 实际带着 U+200E（LRM，方向标记）和千分位逗号。
     /// 直接逐字符比较会把「正确」判成「failure」—— 而且只在这种格式出现时才复现，很难查。
     ///
-    /// 规则：去掉 Unicode 格式类/控制类字符（LRM、ZWSP、BOM 等）+ 去掉千分位逗号 + 去首尾空白。
-    /// 代价：用逗号做小数点的地区会被误规范化 —— 本项目目标环境是 zh_CN/en_US，
-    /// 两边同时规范化，因此比较仍然对称；需要严格逐字节比较时用 `--match strict`。
+    /// 去除格式控制字符和首尾空白。只有整个显示值符合千分位数字格式时才移除逗号。
     static func normalize(_ s: String) -> String {
         var out = String.UnicodeScalarView()
         for u in s.unicodeScalars {
@@ -219,10 +214,14 @@ enum ExpectedStateVerifier {
             case .format, .control: continue        // LRM / ZWSP / BOM 等不可见字符
             default: break
             }
-            if u == "," || u == "\u{00A0}" { continue }   // 千分位分隔符 / 不换行空格
             out.append(u)
         }
-        return String(out).trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = String(out).trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.range(of: #"^[+−-]?[0-9]{1,3}(,[0-9]{3})+(\.[0-9]+)?$"#,
+                       options: .regularExpression) != nil {
+            return value.replacingOccurrences(of: ",", with: "")
+        }
+        return value
     }
 
     static func matches(_ actual: String, _ expected: String, mode: String) -> Bool {
@@ -235,9 +234,8 @@ enum ExpectedStateVerifier {
         switch mode {
         case "contains": return a.contains(e)
         case "not_equals": return a != e
-        case "changed": return true          // 由调用方另行比较前后
-        case "not_changed": return true
-        default: return a == e
+        case "equals": return a == e
+        default: return false
         }
     }
 
@@ -249,66 +247,58 @@ enum ExpectedStateVerifier {
                          delivered: Bool,
                          failureReason: String,
                          targetDesc: String,
-                         actionDesc: String,
-                         elsewhere: ElementReadout? = nil) -> VerifyReport {
+                         actionDesc: String) -> VerifyReport {
         var r = VerifyReport()
         r.precondition = pre
         r.actualState = actual
         r.targetDesc = targetDesc
         r.actionDesc = actionDesc
 
-        // ① 显式期望：这是最强判据
-        if let want = expectation.value, !want.isEmpty {
+        guard delivered else {
+            r.result = .failure
+            r.verificationMethod = "dispatch_unconfirmed"
+            r.clickConsumed = failureReason == "ax_press_unconfirmed" ? "unproven" : "no"
+            if !failureReason.isEmpty { r.notes.append(failureReason) }
+            return r
+        }
+        if let want = expectation.value {
             r.expectedDesc = "\(expectation.match) \"\(want)\""
-            guard actual.found else {
-                r.result = .inconclusive
+            guard let stateDidChange = stateChanged(pre, actual, mode: expectation.match) else {
                 r.verificationMethod = "ax_state_unreadable"
                 r.confidence = 0.30
-                r.notes.append("读不到状态元素，无法判断结果")
+                r.notes.append("未能在同一目标控件取得可比较的前后读数")
                 return r
             }
-            let okNow = matches(actual.stateValue, want, mode: expectation.match)
-            let okBefore = pre.found && matches(pre.stateValue, want, mode: expectation.match)
 
+            let okNow: Bool
+            let okBefore: Bool
+            switch expectation.match {
+            case "changed":
+                okNow = stateDidChange
+                okBefore = false
+            case "not_changed":
+                okNow = !stateDidChange
+                okBefore = false
+            default:
+                okNow = matches(actual.stateValue, want, mode: expectation.match)
+                okBefore = matches(pre.stateValue, want, mode: expectation.match)
+            }
             if okNow && okBefore {
-                // 前后都满足：可能是幂等操作，也可能是点击没被消费
                 r.result = .alreadySatisfied
                 r.verificationMethod = "ax_state_pre_equals_expected"
                 r.confidence = 0.60
-                r.clickConsumed = delivered ? "unproven" : "no"
                 r.notes.append("操作前已满足期望（\(pre.stateValue)），不能据此证明点击被消费")
-                return r
-            }
-            if okNow {
+            } else if okNow {
                 r.result = .success
                 r.verificationMethod = "ax_state_matches_expected"
                 r.confidence = 0.95
-                r.clickConsumed = "proven"
-                r.notes.append("状态 \(pre.stateValue.isEmpty ? "?" : pre.stateValue) → \(actual.stateValue)")
-                return r
-            }
-            // 主元素没达到期望，但在窗口别处找到了期望值
-            if let e = elsewhere, e.found {
-                r.result = .success
-                r.verificationMethod = "ax_value_found_elsewhere"
-                r.confidence = 0.85
-                r.clickConsumed = "proven"
-                r.actualState = e
-                r.notes.append("主显示元素是 \(actual.stateValue)，期望值出现在 \(e.role)"
-                               + "（path \(e.path)）—— 典型是「表达式行 / 历史行」与「结果行」分离的界面")
-                return r
-            }
-            // 没达到期望
-            r.result = .failure
-            r.verificationMethod = "ax_state_mismatch"
-            r.confidence = 0.95
-            r.clickConsumed = changed == true ? "proven" : "unproven"
-            r.notes.append("期望 \"\(want)\"，实际 \"\(actual.stateValue)\"")
-            if changed == true && actual.stateValue != pre.stateValue {
-                r.notes.append("目标被错误点击或产生了意外结果")
-            } else if changed != true {
-                r.notes.append("状态未变化；投递=\(delivered ? "已投递" : "未投递")"
-                               + (failureReason.isEmpty ? "" : "，原因=\(failureReason)"))
+                r.clickConsumed = stateDidChange ? "proven" : "unproven"
+                r.notes.append("状态 \(pre.stateValue) → \(actual.stateValue)")
+            } else {
+                r.result = .failure
+                r.verificationMethod = "ax_state_mismatch"
+                r.confidence = 0.95
+                r.notes.append("期望 \"\(want)\", 实际 \"\(actual.stateValue)\"")
             }
             return r
         }
@@ -316,10 +306,10 @@ enum ExpectedStateVerifier {
         // ② 没给显式期望：只能弱验证（指纹/整体变化）
         r.expectedDesc = "changed"
         if changed == true {
-            r.result = .success
+            r.result = expectation.match == "not_changed" ? .failure : .success
             r.verificationMethod = "ui_changed"
             r.confidence = 0.75
-            r.clickConsumed = "proven"
+            r.clickConsumed = "unproven"
         } else if changed == false {
             // 关键修正：无变化 ≠ 失败。可能是幂等，也可能事件没被消费。
             if let idem = expectation.idempotent, idem {
@@ -350,22 +340,23 @@ enum ExpectedStateVerifier {
         return r
     }
 
-    /// 等待期望值出现（应用常常异步更新 UI）；超时返回最后一次读数
-    static func waitFor(pid: pid_t, path: [Int], expected: String, mode: String,
-                        timeoutMs: Int) -> (ElementReadout, Int) {
-        let t0 = nowNs()
-        var last = readPath(pid: pid, path: path)
-        if !last.found { return (last, 0) }
-        if matches(last.stateValue, expected, mode: mode) {
-            return (last, Int(msSince(t0)))
-        }
-        while msSince(t0) < Double(timeoutMs) {
-            usleep(25_000)
-            last = readPath(pid: pid, path: path)
-            if matches(last.stateValue, expected, mode: mode) {
-                return (last, Int(msSince(t0)))
+    /// 等待同一目标控件的值更新。窗口、路径或控件身份变化后，读数不能用于验证。
+    static func waitFor(pid: pid_t, windowID: CGWindowID, pre: ElementReadout,
+                        expected: String, mode: String, timeoutMs: Int) -> ElementReadout {
+        let started = nowNs()
+        let wasSatisfied = matches(pre.stateValue, expected, mode: mode)
+        var last = readPath(pid: pid, path: pre.path, windowID: windowID)
+        while let changed = stateChanged(pre, last, mode: mode) {
+            let matched: Bool
+            switch mode {
+            case "changed": matched = changed
+            case "not_changed": matched = changed // 观察完整时段，遇到任何可见变化便停止。
+            default: matched = !wasSatisfied && matches(last.stateValue, expected, mode: mode)
             }
+            if matched || msSince(started) >= Double(timeoutMs) { break }
+            usleep(25_000)
+            last = readPath(pid: pid, path: pre.path, windowID: windowID)
         }
-        return (last, Int(msSince(t0)))
+        return last
     }
 }

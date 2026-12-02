@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import ApplicationServices
+import CoreGraphics
 
 // MARK: - AX 快照模型
 struct AXItem {
@@ -25,6 +26,7 @@ struct AXSnapshot {
     var items: [AXItem]
     var truncated: Bool
     var elapsedMs: Int
+    var windowID: CGWindowID? = nil
 }
 
 let ignoreAttrValueRoles: Set<String> = [
@@ -52,7 +54,7 @@ func childrenForWalk(_ el: AXUIElement, depth: Int, skipMenuBar: Bool) -> [AXUIE
 }
 
 func walkAX(pid: pid_t, maxDepth: Int, maxNodes: Int, includeActions: Bool,
-            skipMenuBar: Bool = true) -> AXSnapshot {
+            skipMenuBar: Bool = true, windowID: CGWindowID? = nil) -> AXSnapshot {
     let t0 = Date()
     var items: [AXItem] = []
     var truncated = false
@@ -61,6 +63,11 @@ func walkAX(pid: pid_t, maxDepth: Int, maxNodes: Int, includeActions: Bool,
     func visit(_ el: AXUIElement, path: [Int], depth: Int) {
         if items.count >= maxNodes { truncated = true; return }
         let role = axStr(el, kAXRoleAttribute) ?? "?"
+        if let windowID, depth > 0 {
+            guard role != (kAXWindowRole as String), axPid(el) == pid else { return }
+            if let window = axAttr(el, kAXWindowAttribute), CFGetTypeID(window) == AXUIElementGetTypeID(),
+               !isAXWindow(window as! AXUIElement, pid: pid, windowID: windowID) { return }
+        }
         let subrole = axStr(el, kAXSubroleAttribute) ?? ""
         var valueStr = ""
         if let v = axAttr(el, kAXValueAttribute) {
@@ -84,18 +91,29 @@ func walkAX(pid: pid_t, maxDepth: Int, maxNodes: Int, includeActions: Bool,
             childCount: 0
         )
         items.append(item)
-        guard depth < maxDepth else { return }
-        let kids = childrenForWalk(el, depth: depth, skipMenuBar: skipMenuBar)
+        let kids = childrenForWalk(el, depth: path.count, skipMenuBar: skipMenuBar)
         items[items.count - 1].childCount = kids.count
+        guard depth < maxDepth else {
+            if !kids.isEmpty { truncated = true }
+            return
+        }
         for (i, k) in kids.enumerated() {
-            visit(k, path: path + [i], depth: depth + 1)
             if items.count >= maxNodes { truncated = true; break }
+            visit(k, path: path + [i], depth: depth + 1)
         }
     }
 
-    visit(root, path: [], depth: 0)
+    if let windowID {
+        if let match = childrenForWalk(root, depth: 0, skipMenuBar: skipMenuBar).enumerated().first(where: {
+            isAXWindow($0.element, pid: pid, windowID: windowID)
+        }) {
+            visit(match.element, path: [match.offset], depth: 0)
+        }
+    } else {
+        visit(root, path: [], depth: 0)
+    }
     return AXSnapshot(pid: pid, items: items, truncated: truncated,
-                      elapsedMs: Int(Date().timeIntervalSince(t0) * 1000))
+                      elapsedMs: Int(Date().timeIntervalSince(t0) * 1000), windowID: windowID)
 }
 
 func renderAX(_ snap: AXSnapshot, maxNodes: Int, showActions: Bool) -> String {
@@ -119,8 +137,9 @@ func renderAX(_ snap: AXSnapshot, maxNodes: Int, showActions: Bool) -> String {
     return lines.joined(separator: "\n")
 }
 
-func snapshotFile(_ pid: pid_t) -> URL {
-    stateDir().appendingPathComponent("snap-\(pid).json")
+func snapshotFile(_ pid: pid_t, windowID: CGWindowID? = nil) -> URL {
+    let suffix = windowID.map { "-\($0)" } ?? ""
+    return stateDir().appendingPathComponent("snap-\(pid)\(suffix).json")
 }
 
 /// 清理已退出进程留下的快照缓存（snap-<pid>.json）。
@@ -130,9 +149,17 @@ func pruneStaleSnapshots() -> Int {
     let fm = FileManager.default
     guard let files = try? fm.contentsOfDirectory(atPath: stateDir().path) else { return 0 }
     var removed = 0
+    var liveWindows: [CGWindowID: pid_t]?
     for name in files where name.hasPrefix("snap-") && name.hasSuffix(".json") {
-        let mid = name.dropFirst(5).dropLast(5)
-        guard let pid = pid_t(mid), kill(pid, 0) != 0 else { continue }   // 进程还活着就留着
+        let components = name.dropFirst(5).dropLast(5).split(separator: "-")
+        guard let first = components.first, let pid = pid_t(first), pid > 0 else { continue }
+        if kill(pid, 0) == 0 || errno == EPERM {
+            guard components.count == 2, let windowID = CGWindowID(components[1]) else { continue }
+            if liveWindows == nil {
+                liveWindows = Dictionary(uniqueKeysWithValues: listCGWindows(onScreenOnly: false).map { ($0.id, $0.pid) })
+            }
+            if liveWindows?[windowID] == pid { continue }
+        }
         if (try? fm.removeItem(atPath: stateDir().appendingPathComponent(name).path)) != nil { removed += 1 }
     }
     return removed
@@ -140,15 +167,15 @@ func pruneStaleSnapshots() -> Int {
 
 func saveSnapshot(_ snap: AXSnapshot) {
     let arr: [[String: Any]] = snap.items.map { it in
-        ["index": it.index, "path": it.path, "role": it.role, "title": it.title]
+        ["index": it.index, "path": it.path]
     }
     if let data = try? JSONSerialization.data(withJSONObject: arr) {
-        try? data.write(to: snapshotFile(snap.pid))
+        try? data.write(to: snapshotFile(snap.pid, windowID: snap.windowID), options: .atomic)
     }
 }
 
-func loadSnapshotPaths(_ pid: pid_t) -> [[Int]]? {
-    guard let data = try? Data(contentsOf: snapshotFile(pid)),
+func loadSnapshotPaths(_ pid: pid_t, windowID: CGWindowID? = nil) -> [[Int]]? {
+    guard let data = try? Data(contentsOf: snapshotFile(pid, windowID: windowID)),
           let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
     return arr.compactMap { d -> [Int]? in
         guard let p = d["path"] as? [Int] else { return nil }
@@ -156,13 +183,66 @@ func loadSnapshotPaths(_ pid: pid_t) -> [[Int]]? {
     }
 }
 
-func elementAt(pid: pid_t, path: [Int], skipMenuBar: Bool = true) -> AXUIElement? {
+private func isAXWindow(_ element: AXUIElement, pid: pid_t, windowID: CGWindowID) -> Bool {
+    axPid(element) == pid && axStr(element, kAXRoleAttribute) == (kAXWindowRole as String)
+        && cgWindowId(of: element) == windowID
+}
+
+func axWindowElement(pid: pid_t, windowID: CGWindowID) -> AXUIElement? {
+    windowsOf(pid).first { isAXWindow($0, pid: pid, windowID: windowID) }
+}
+
+func elementBelongsToAXWindow(_ element: AXUIElement, pid: pid_t, windowID: CGWindowID) -> Bool {
+    guard axPid(element) == pid else { return false }
+    if isAXWindow(element, pid: pid, windowID: windowID) { return true }
+    if let window = axAttr(element, kAXWindowAttribute), CFGetTypeID(window) == AXUIElementGetTypeID() {
+        return isAXWindow(window as! AXUIElement, pid: pid, windowID: windowID)
+    }
+    var current = element
+    // Some providers expose parent links only, including document descendants.
+    for _ in 0..<32 {
+        guard let value = axAttr(current, kAXParentAttribute),
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
+        let parent = value as! AXUIElement
+        guard axPid(parent) == pid, !CFEqual(current, parent) else { return false }
+        let role = axStr(parent, kAXRoleAttribute)
+        if role == (kAXWindowRole as String) { return cgWindowId(of: parent) == windowID }
+        if role == (kAXApplicationRole as String) { return false }
+        current = parent
+    }
+    return false
+}
+
+func focusedAXElement(pid: pid_t) -> AXUIElement? {
+    guard let value = axAttr(appElement(pid), kAXFocusedUIElementAttribute),
+          CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    let element = value as! AXUIElement
+    return axPid(element) == pid ? element : nil
+}
+
+func focusedAXWindowID(pid: pid_t) -> CGWindowID? {
+    guard let value = axAttr(appElement(pid), kAXFocusedWindowAttribute),
+          CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    let window = value as! AXUIElement
+    guard axPid(window) == pid, axStr(window, kAXRoleAttribute) == (kAXWindowRole as String) else { return nil }
+    return cgWindowId(of: window)
+}
+
+func focusedAXWindowMatches(pid: pid_t, windowID: CGWindowID) -> Bool {
+    focusedAXWindowID(pid: pid) == windowID
+}
+
+func elementAt(pid: pid_t, path: [Int], skipMenuBar: Bool = true,
+               windowID: CGWindowID? = nil) -> AXUIElement? {
     var el = appElement(pid)
+    if windowID != nil && path.isEmpty { return nil }
     for (depth, idx) in path.enumerated() {
         let kids = childrenForWalk(el, depth: depth, skipMenuBar: skipMenuBar)
         guard idx >= 0, idx < kids.count else { return nil }
         el = kids[idx]
+        if let windowID, depth == 0, !isAXWindow(el, pid: pid, windowID: windowID) { return nil }
     }
+    if let windowID, !elementBelongsToAXWindow(el, pid: pid, windowID: windowID) { return nil }
     return el
 }
 
@@ -170,11 +250,13 @@ func elementAt(pid: pid_t, path: [Int], skipMenuBar: Bool = true) -> AXUIElement
 func cmdAXTree(_ args: Args) {
     gJSONMode = args.flag("json")
     gPretty = args.flag("pretty")
-    let pid = resolvePid(args)
+    let target = inputTarget(args)
+    let pid = target.pid ?? resolvePid(args)
     let maxDepth = args.int("depth") ?? 12
     let maxNodes = args.int("max") ?? 2000
     let snap = walkAX(pid: pid, maxDepth: maxDepth, maxNodes: maxNodes, includeActions: !args.flag("no-actions"),
-                      skipMenuBar: !args.flag("menubar"))
+                      skipMenuBar: !args.flag("menubar"), windowID: target.windowId)
+    if target.windowId != nil, snap.items.isEmpty { fail("无法读取目标窗口的辅助功能树", code: 5) }
     saveSnapshot(snap)
     if gJSONMode {
         emit(["ok": true, "pid": Int(pid), "count": snap.items.count, "truncated": snap.truncated,
@@ -207,14 +289,16 @@ func cmdAXTree(_ args: Args) {
 func cmdAXFind(_ args: Args) {
     gJSONMode = args.flag("json")
     gPretty = args.flag("pretty")
-    let pid = resolvePid(args)
+    let target = inputTarget(args)
+    let pid = target.pid ?? resolvePid(args)
     let text = (args.str("text") ?? "").lowercased()
     let roleFilter = args.str("role")?.lowercased()
     let actionFilter = args.str("action")?.lowercased()
     let exact = args.flag("exact")
     guard !text.isEmpty || roleFilter != nil || actionFilter != nil else { fail("至少给 --text / --role / --action 之一") }
     let snap = walkAX(pid: pid, maxDepth: args.int("depth") ?? 15, maxNodes: args.int("max") ?? 4000, includeActions: true,
-                      skipMenuBar: !args.flag("menubar"))
+                      skipMenuBar: !args.flag("menubar"), windowID: target.windowId)
+    if target.windowId != nil, snap.items.isEmpty { fail("无法读取目标窗口的辅助功能树", code: 5) }
     saveSnapshot(snap)  // find 也写快照，保证后续 --index 与本次结果同源
     let hits = snap.items.filter { it in
         if let r = roleFilter, !it.role.lowercased().contains(r) && !it.subrole.lowercased().contains(r) { return false }
@@ -248,33 +332,44 @@ func cmdAXFind(_ args: Args) {
 }
 
 // MARK: - 命令：act / set
-func resolveElement(_ args: Args, pid: pid_t) -> AXUIElement {
-    if let idx = args.int("index") {
-        guard let paths = loadSnapshotPaths(pid), idx >= 0, idx < paths.count else {
-            fail("快照里没有 index=\(idx)，先跑一次 ax-tree")
+func resolveElement(_ args: Args, pid: pid_t, windowID: CGWindowID? = nil) -> AXUIElement {
+    let skipMenuBar = !args.flag("menubar")
+    let hasIndex = args.str("index") != nil || args.flag("index")
+    let hasPath = args.str("path") != nil || args.flag("path")
+    guard !hasIndex || !hasPath else { fail("--index 和 --path 只能选一个") }
+    if hasIndex {
+        guard let idx = args.int("index"), idx >= 0 else { fail("--index 需要非负整数") }
+        guard let paths = loadSnapshotPaths(pid, windowID: windowID), idx < paths.count,
+              let element = elementAt(pid: pid, path: paths[idx], skipMenuBar: skipMenuBar,
+                                      windowID: windowID) else {
+            fail("index=\(idx) 对应元素已失效，请对同一目标重新运行 ax-tree")
         }
-        guard let el = elementAt(pid: pid, path: paths[idx]) else { fail("index=\(idx) 对应元素已失效，重新 ax-tree") }
-        return el
+        return element
     }
-    if let p = args.str("path") {
-        let path = p.split(separator: "/").compactMap { Int($0) }
-        guard let el = elementAt(pid: pid, path: path) else { fail("path 无效: \(p)") }
-        return el
+    if hasPath {
+        guard let rawPath = args.str("path"), !rawPath.isEmpty else { fail("--path 需要有效的 AX 路径") }
+        let components = rawPath.split(separator: "/", omittingEmptySubsequences: false)
+        let path = components.compactMap { Int($0) }
+        guard path.count == components.count,
+              let element = elementAt(pid: pid, path: path, skipMenuBar: skipMenuBar, windowID: windowID) else {
+            fail("path 无效: \(rawPath)")
+        }
+        return element
     }
-    if let wid = args.int("window") {
-        for w in windowsOf(pid) where cgWindowId(of: w) == CGWindowID(wid) { return w }
-        fail("找不到窗口 \(wid)")
+    if let windowID {
+        guard let element = axWindowElement(pid: pid, windowID: windowID) else {
+            fail("找不到窗口 \(windowID)")
+        }
+        return element
     }
-    if let all = axAttr(appElement(pid), kAXWindowsAttribute) as? [AXUIElement], let w = all.first {
-        return w
-    }
-    return appElement(pid)
+    return windowsOf(pid).first ?? appElement(pid)
 }
 
 func cmdAXAct(_ args: Args) {
     gJSONMode = args.flag("json")
-    let pid = resolvePid(args)
-    let el = resolveElement(args, pid: pid)
+    let target = inputTarget(args)
+    let pid = target.pid ?? resolvePid(args)
+    let el = resolveElement(args, pid: pid, windowID: target.windowId)
     let action = args.str("action") ?? kAXPressAction as String
     enforceGuard(pid: pid, action: "ax-act \(action)")
     let err = AXUIElementPerformAction(el, action as CFString)
@@ -292,8 +387,9 @@ func cmdAXAct(_ args: Args) {
 
 func cmdAXSet(_ args: Args) {
     gJSONMode = args.flag("json")
-    let pid = resolvePid(args)
-    let el = resolveElement(args, pid: pid)
+    let target = inputTarget(args)
+    let pid = target.pid ?? resolvePid(args)
+    let el = resolveElement(args, pid: pid, windowID: target.windowId)
     let attr = args.str("attr") ?? kAXValueAttribute as String
     enforceGuard(pid: pid, action: "ax-set \(attr)")
     let value = args.str("value") ?? ""
@@ -378,21 +474,23 @@ func resolvePid(_ args: Args) -> pid_t {
 func cmdAppState(_ args: Args) {
     gJSONMode = args.flag("json")
     gPretty = args.flag("pretty")
-    let pid = resolvePid(args)
+    let target = inputTarget(args)
+    let pid = target.pid ?? resolvePid(args)
     let maxNodes = args.int("max") ?? 900
     let snap = walkAX(pid: pid, maxDepth: args.int("depth") ?? 14, maxNodes: maxNodes, includeActions: true,
-                      skipMenuBar: !args.flag("menubar"))
+                      skipMenuBar: !args.flag("menubar"), windowID: target.windowId)
+    if target.windowId != nil, snap.items.isEmpty { fail("无法读取目标窗口的辅助功能树", code: 5) }
     saveSnapshot(snap)
     let text = renderAX(snap, maxNodes: maxNodes, showActions: true)
 
-    if let wid = args.int("window") ?? mainWindowId(for: pid).map({ Int($0) }) {
+    if let wid = target.windowId ?? mainWindowId(for: pid) {
         let fm = FileManager.default
         let outURL = tmpDir().appendingPathComponent("appstate-\(pid)-\(Int(Date().timeIntervalSince1970)).png")
-        if captureWindowOnce(windowId: CGWindowID(wid), maxWidth: args.int("max-width"), to: outURL) {
+        if captureWindowOnce(windowId: wid, maxWidth: args.int("max-width"), to: outURL) {
             let size = (try? fm.attributesOfItem(atPath: outURL.path)[.size] as? Int) ?? 0
             if gJSONMode {
                 emit(["ok": true, "pid": Int(pid), "app": findRunningApp("\(pid)")?.localizedName ?? "",
-                      "windowId": wid, "screenshot": outURL.path, "screenshotBytes": size ?? 0,
+                      "windowId": wid, "screenshot": outURL.path, "screenshotBytes": size,
                       "axText": text, "nodeCount": snap.items.count])
             } else {
                 emitText(text)

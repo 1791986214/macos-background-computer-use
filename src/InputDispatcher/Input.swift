@@ -77,11 +77,11 @@ func postEvent(_ e: CGEvent, pid: pid_t?) {
 
 // MARK: - 鼠标
 func mousePointFromArgs(_ args: Args) -> CGPoint {
-    guard let x = args.dbl("x"), let y = args.dbl("y") else {
+    guard let x = args.dbl("x"), let y = args.dbl("y"), x.isFinite, y.isFinite else {
         // 支持 --at "12,34"
         if let at = args.str("at") {
             let p = at.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-            if p.count == 2 { return CGPoint(x: p[0], y: p[1]) }
+            if p.count == 2, p.allSatisfy({ $0.isFinite }) { return CGPoint(x: p[0], y: p[1]) }
         }
         fail("需要 --x --y（屏幕坐标，左上原点，单位 point）")
     }
@@ -89,7 +89,7 @@ func mousePointFromArgs(_ args: Args) -> CGPoint {
 }
 
 func mouseEvent(_ type: CGEventType, _ p: CGPoint, button: CGMouseButton, clickState: Int64 = 1, windowId: CGWindowID? = nil) -> CGEvent? {
-    guard let e = CGEvent(mouseEventSource: hidSource, mouseType: type, mouseCursorPosition: p, mouseButton: button) else { return nil }
+    guard let e = CGEvent(mouseEventSource: windowId == nil ? hidSource : combinedSource, mouseType: type, mouseCursorPosition: p, mouseButton: button) else { return nil }
     e.setIntegerValueField(.mouseEventClickState, value: clickState)
     if let w = windowId {
         e.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(w))
@@ -98,9 +98,24 @@ func mouseEvent(_ type: CGEventType, _ p: CGPoint, button: CGMouseButton, clickS
     return e
 }
 
-func moveMouse(_ p: CGPoint, pid: pid_t?) {
-    assertHIDMouseAllowed("moveMouse")
-    if let e = mouseEvent(.mouseMoved, p, button: .left) { postEvent(e, pid: pid) }
+func applyWindowContext(_ event: CGEvent, window: CGWin, at point: CGPoint) {
+    event.setIntegerValueField(EVFIELD_WINDOW_NUMBER, value: Int64(window.id))
+    event.setIntegerValueField(EVFIELD_WINDOW_CONTEXT, value: 12345)
+    event.setIntegerValueField(EVFIELD_WIN_UNDER_PTR, value: Int64(window.id))
+    event.setIntegerValueField(EVFIELD_WIN_HANDLER, value: Int64(window.id))
+    cgSetWindowLocation?(event, windowLocal(from: point, in: window.bounds))
+}
+
+func moveMouse(_ p: CGPoint, pid: pid_t?, window: CGWin? = nil) {
+    if pid == nil { assertHIDMouseAllowed("moveMouse") }
+    guard let event = mouseEvent(.mouseMoved, p, button: .left, windowId: window?.id) else { fail("无法构造鼠标移动事件") }
+    if let window, let pid {
+        guard targetedMouseWindowIsSafe(pid: pid, windowID: window.id, frame: window.bounds, points: [p]) else {
+            fail("目标窗口不可定向投递移动事件", code: 5)
+        }
+        applyWindowContext(event, window: window, at: p)
+    }
+    postEvent(event, pid: pid)
 }
 
 func clickMouse(at p: CGPoint, button: String, count: Int, pid: pid_t?, windowId: CGWindowID?) {
@@ -137,161 +152,241 @@ func dragMouse(from a: CGPoint, to b: CGPoint, pid: pid_t?, windowId: CGWindowID
     if let u = mouseEvent(.leftMouseUp, b, button: .left, windowId: windowId) { postEvent(u, pid: pid) }
 }
 
-func scrollMouse(dx: Int32, dy: Int32, at p: CGPoint?, pid: pid_t?) {
-    assertHIDMouseAllowed("scrollMouse")
-    if let p = p { moveMouse(p, pid: pid); usleep(20_000) }
-    guard let e = CGEvent(scrollWheelEvent2Source: hidSource, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return }
-    postEvent(e, pid: pid)
+func scrollMouse(dx: Int32, dy: Int32, at point: CGPoint?, pid: pid_t?, window: CGWin?) {
+    if pid == nil {
+        assertHIDMouseAllowed("scrollMouse")
+        if let point { moveMouse(point, pid: nil); usleep(20_000) }
+    }
+    guard let event = CGEvent(scrollWheelEvent2Source: pid == nil ? hidSource : combinedSource, units: .line, wheelCount: 2,
+                              wheel1: dy, wheel2: dx, wheel3: 0) else { fail("无法构造滚动事件") }
+    if let point { event.location = point }
+    if let window, let pid {
+        guard targetedMouseWindowIsSafe(pid: pid, windowID: window.id, frame: window.bounds,
+                                        points: [event.location]) else {
+            fail("目标窗口不可定向投递滚动事件", code: 5)
+        }
+        applyWindowContext(event, window: window, at: event.location)
+    }
+    postEvent(event, pid: pid)
 }
 
 // MARK: - 键盘
-func pressKeyCombo(_ combo: KeyCombo, pid: pid_t?) {
-    guard let down = CGEvent(keyboardEventSource: hidSource, virtualKey: combo.keyCode, keyDown: true),
-          let up = CGEvent(keyboardEventSource: hidSource, virtualKey: combo.keyCode, keyDown: false) else { return }
+@discardableResult
+func pressKeyCombo(_ combo: KeyCombo, pid: pid_t?, windowID: CGWindowID? = nil) -> Bool {
+    guard CGPreflightPostEventAccess() else { return false }
+    let source = pid == nil ? hidSource : combinedSource
+    guard let down = CGEvent(keyboardEventSource: source, virtualKey: combo.keyCode, keyDown: true),
+          let up = CGEvent(keyboardEventSource: source, virtualKey: combo.keyCode, keyDown: false) else { return false }
     down.flags = combo.flags
     up.flags = combo.flags
+    if let windowID {
+        guard let pid, focusedAXWindowMatches(pid: pid, windowID: windowID) else { return false }
+    }
     postEvent(down, pid: pid)
-    usleep(8_000)
+    if windowID == nil { usleep(8_000) }
     postEvent(up, pid: pid)
+    return true
 }
 
-func typeText(_ text: String, pid: pid_t?, perCharDelayUs: UInt32 = 3_000) {
-    // 用 unicode 事件，支持中文/emoji
+@discardableResult
+func typeText(_ text: String, pid: pid_t?, perCharDelayUs: UInt32 = 3_000,
+              windowID: CGWindowID? = nil, expectedElement: AXUIElement? = nil) -> Bool {
+    guard CGPreflightPostEventAccess() else { return false }
+    let pinnedElement: AXUIElement?
+    if let windowID {
+        guard let pid,
+              let element = expectedElement ?? focusedAXElement(pid: pid),
+              elementBelongsToAXWindow(element, pid: pid, windowID: windowID) else { return false }
+        pinnedElement = element
+    } else {
+        guard expectedElement == nil else { return false }
+        pinnedElement = nil
+    }
+    let source = pid == nil ? hidSource : combinedSource
     let chars = Array(text.utf16)
-    var i = 0
-    while i < chars.count {
-        let chunk = Array(chars[i..<min(i + 16, chars.count)])
-        guard let down = CGEvent(keyboardEventSource: hidSource, virtualKey: 0, keyDown: true),
-              let up = CGEvent(keyboardEventSource: hidSource, virtualKey: 0, keyDown: false) else { return }
-        var c = chunk
-        down.keyboardSetUnicodeString(stringLength: c.count, unicodeString: &c)
-        up.keyboardSetUnicodeString(stringLength: c.count, unicodeString: &c)
-        postEvent(down, pid: pid)
-        postEvent(up, pid: pid)
-        i += chunk.count
+    var pairs: [(down: CGEvent, up: CGEvent)] = []
+    var offset = 0
+    while offset < chars.count {
+        var end = min(offset + 16, chars.count)
+        if end < chars.count && UTF16.isTrailSurrogate(chars[end]) { end -= 1 }
+        var chunk = Array(chars[offset..<end])
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { return false }
+        down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+        up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+        pairs.append((down, up))
+        offset = end
+    }
+    for pair in pairs {
+        if let windowID, let pinnedElement {
+            guard let pid, focusedAXWindowMatches(pid: pid, windowID: windowID),
+                  let focused = focusedAXElement(pid: pid), CFEqual(pinnedElement, focused) else { return false }
+        }
+        postEvent(pair.down, pid: pid)
+        postEvent(pair.up, pid: pid)
         usleep(perCharDelayUs)
     }
+    return true
 }
 
 // MARK: - 命令
 func inputTarget(_ args: Args) -> (pid: pid_t?, windowId: CGWindowID?) {
-    var pid: pid_t? = nil
-    var wid: CGWindowID? = nil
-    if let p = args.int("pid") { pid = pid_t(p) }
-    else if let a = args.str("app") {
-        guard let app = findRunningApp(a) else { fail("找不到应用: \(a)") }
+    var pid: pid_t?
+    if args.str("pid") != nil || args.flag("pid") {
+        guard let value = args.int("pid"), let target = pid_t(exactly: value), target > 0 else {
+            fail("--pid 需要有效的进程号")
+        }
+        pid = target
+    }
+    if args.str("app") != nil || args.flag("app") {
+        guard let token = args.str("app"), !token.isEmpty,
+              let app = findRunningApp(token) else { fail("找不到应用: \(args.str("app") ?? "")", code: 5) }
+        if let pid, pid != app.processIdentifier { fail("--app 与 --pid 指向不同进程", code: 5) }
         pid = app.processIdentifier
     }
-    if let w = args.int("window") { wid = CGWindowID(w) }
-    return (pid, wid)
+    if args.str("window") != nil || args.flag("window") {
+        guard let value = args.int("window"), let wid = CGWindowID(exactly: value), wid != 0 else {
+            fail("--window 需要有效的窗口号")
+        }
+        guard let owner = pidForWindow(wid), owner > 0 else { fail("找不到窗口 \(wid)", code: 5) }
+        if let pid, pid != owner { fail("窗口 \(wid) 不属于进程 \(pid)", code: 5) }
+        return (owner, wid)
+    }
+    if let pid, kill(pid, 0) != 0 && errno != EPERM {
+        fail("找不到进程 \(pid)", code: 5)
+    }
+    return (pid, nil)
+}
+
+func inputWindow(pid: pid_t?, windowId: CGWindowID?, containing point: CGPoint?) -> CGWin? {
+    guard let pid else { return nil }
+    let all = listCGWindows(onScreenOnly: false)
+    if let windowId {
+        guard let window = all.first(where: { $0.id == windowId && $0.pid == pid }) else {
+            fail("目标窗口 \(windowId) 已丢失", code: 5)
+        }
+        if let point, !window.bounds.contains(point) { fail("坐标不在窗口 \(windowId) 内", code: 5) }
+        return window
+    }
+    guard let point else { return nil }
+    let matches = all.filter { $0.pid == pid && $0.bounds.contains(point) }
+    guard matches.count <= 1 else { fail("坐标命中多个目标应用窗口，请用 --window 指定窗口", code: 5) }
+    return matches.first
+}
+
+func requireEventAccess() {
+    guard CGPreflightPostEventAccess() else { fail("当前进程没有事件投递权限", code: 4) }
+}
+
+func eventInputTarget(_ args: Args, action: String) -> (pid: pid_t?, windowId: CGWindowID?) {
+    let target = inputTarget(args)
+    if let pid = target.pid {
+        enforceGuard(pid: pid, action: action)
+    } else if !args.flag("allow-global") {
+        fail("缺少输入目标；请用 --app、--pid 或 --window 指定，或显式加 --allow-global", code: 6)
+    }
+    requireEventAccess()
+    return target
 }
 
 func cmdClick(_ args: Args) {
     gJSONMode = args.flag("json")
     gPretty = args.flag("pretty")
     let p = mousePointFromArgs(args)
-    var (pid, wid) = inputTarget(args)
-    let button = args.str("button") ?? "left"
+    let (pid, wid) = inputTarget(args)
+    let button = (args.str("button") ?? "left").lowercased()
     let count = args.int("count") ?? 1
-    let mode = (args.str("mode") ?? "auto").lowercased()
+    guard ["left", "l", "right", "r", "middle", "m"].contains(button) else {
+        fail("--button 需要 left、right 或 middle")
+    }
+    guard count > 0, args.str("count") == nil || args.int("count") != nil, !args.flag("count") else {
+        fail("--count 需要正整数")
+    }
+    let mode = (args.str("mode") ?? (pid == nil && args.flag("allow-global") ? "global" : "auto")).lowercased()
+    guard ["auto", "ax", "targeted", "global"].contains(mode) else { fail("不支持的点击模式: \(mode)") }
+    let axCompatible = (button == "left" || button == "l") && count == 1
+    if mode == "ax", !axCompatible { fail("AXPress 只支持左键单击") }
+    if mode == "global", !args.flag("allow-global") {
+        fail("全局鼠标注入会移动用户真实指针，需 --allow-global", code: 6)
+    }
+    let window = mode == "global" && wid == nil ? nil : inputWindow(pid: pid, windowId: wid, containing: p)
+    if mode != "global", window == nil { fail("找不到包含该点的目标窗口；请使用 --window <id>", code: 5) }
+    enforceGuard(pid: pid ?? 0, action: "click")
     let verify = args.flag("verify")
+    let fpBefore = verify ? pid.map { axFingerprint(pid: $0, windowID: window?.id) } : nil
+    let cursorBefore = CGEvent(source: nil)?.location
     let wantGhost = args.flag("ghost") || ProcessInfo.processInfo.environment["WBCU_GHOST"] == "1"
 
-    // ---- 解析目标窗口（坐标落在哪个窗口）----
-    var winFrame: CGRect? = nil
-    let allWins = listCGWindows(onScreenOnly: false)
-    if let w = wid, let rec = allWins.first(where: { $0.id == w }) {
-        winFrame = rec.bounds
-        if pid == nil { pid = rec.pid }
-    } else if let pd = pid {
-        // 该 pid 名下包含此点的最小窗口
-        let cands = allWins.filter { $0.pid == pd && $0.bounds.contains(p) }
-        if let best = cands.min(by: { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }) {
-            wid = best.id; winFrame = best.bounds
-        }
-    }
-
-    enforceGuard(pid: pid ?? 0, action: "click")
-    if wantGhost { ghostMove(p); usleep(120_000) }
-
-    var usedMode = "targeted"
+    var usedMode = mode
     var axAction = ""
-    let fpBefore = verify ? axFingerprint(pid: pid ?? 0) : ("", 0)
-
-    // ---- 策略 1：AX 语义（可用则优先，天然支持后台与遮挡）----
-    if mode == "ax" || mode == "auto", let pd = pid,
-       let el = findPressableElement(pid: pd, at: p) {
-        let r = AXUIElementPerformAction(el, kAXPressAction as CFString)
-        if r == .success { usedMode = "ax"; axAction = kAXPressAction as String }
-    }
-
-    // ---- 策略 2：进程级定向投递 ----
-    var escalated = false
-    func doTargeted() {
-        guard let pd = pid, let w = wid, let f = winFrame else { return }
-        targetedClick(at: p, pid: pd, windowId: w, windowFrame: f, button: button, clickCount: count)
-    }
-    if usedMode == "ax" {
-        if verify {
-            usleep(220_000)
-            let fpAfter = axFingerprint(pid: pid ?? 0)
-            if fpAfter.hash == fpBefore.0 && mode == "auto" {
-                // AX 没产生可见变化 → 自动升级到定向事件
-                doTargeted(); usedMode = "targeted"; escalated = true
+    var axAttempted = false
+    if mode == "global" {
+        requireEventAccess()
+        clickMouse(at: p, button: button, count: count, pid: nil, windowId: window?.id)
+    } else if let window {
+        if axCompatible, mode != "targeted",
+           let element = findPressableElement(pid: window.pid, at: p, windowId: window.id) {
+            axAttempted = true
+            guard let liveWindow = inputWindow(pid: window.pid, windowId: window.id, containing: p),
+                  liveWindow.bounds == window.bounds,
+                  elementBelongsToAXWindow(element, pid: window.pid, windowID: window.id) else {
+                fail("点击前目标窗口已变化", code: 5)
+            }
+            let result = AXUIElementPerformAction(element, kAXPressAction as CFString)
+            if result == .success {
+                usedMode = "ax"
+                axAction = kAXPressAction as String
+            } else if mode == "ax" || result != .actionUnsupported {
+                fail("AXPress 失败: \(axErrorName(result))", code: 3)
             }
         }
-    } else if mode != "global" {
-        guard wid != nil, winFrame != nil else {
-            fail("找不到包含该点的目标窗口；坐标点击请用 --window <id> 指定，或加 --allow-global 走全局注入", code: 5)
+        if axAction.isEmpty {
+            if mode == "ax" { fail("目标窗口内找不到可 AXPress 的控件", code: 5) }
+            requireEventAccess()
+            guard let liveWindow = inputWindow(pid: window.pid, windowId: window.id, containing: p),
+                  liveWindow.bounds == window.bounds else { fail("点击前目标窗口已变化", code: 5) }
+            guard targetedClick(at: p, pid: window.pid, windowId: window.id, windowFrame: liveWindow.bounds,
+                                button: button, clickCount: count) else {
+                fail("无法向目标窗口投递定向点击", code: 3)
+            }
+            usedMode = "targeted"
         }
-        doTargeted(); usedMode = "targeted"
     }
 
-    // ---- 策略 3：全局 HID（必须显式批准，绝不静默兜底）----
-    if mode == "global" {
-        guard args.flag("allow-global") else {
-            fail("全局鼠标注入会移动用户真实指针，必须显式加 --allow-global 才会执行", code: 6)
-        }
-        clickMouse(at: p, button: button, count: count, pid: nil, windowId: wid)
-        usedMode = "global"
+    var changed: Bool?
+    if let before = fpBefore, before.nodes > 1, let pid {
+        usleep(260_000)
+        let after = axFingerprint(pid: pid, windowID: window?.id)
+        if after.nodes > 1 { changed = after.hash != before.hash }
     }
-
+    let verification = verify ? changed.map { $0 ? "changed" : "no_observable_change" } ?? "inconclusive"
+        : "not_requested"
+    let ok = !verify || changed == true
+    let pointerMoved = cursorBefore.flatMap { before in
+        CGEvent(source: nil).map { hypot($0.location.x - before.x, $0.location.y - before.y) >= 1.5 }
+    }
     if wantGhost { ghostClick(p, usedMode) }
 
-    var changed: Bool? = nil
-    if verify {
-        usleep(260_000)
-        let fpAfter = axFingerprint(pid: pid ?? 0)
-        changed = fpAfter.hash != fpBefore.0
+    if gJSONMode {
+        emit(["ok": ok, "action": "click", "mode": usedMode, "escalatedFromAX": axAttempted && usedMode == "targeted",
+              "x": p.x, "y": p.y, "button": button, "count": count, "pid": pid ?? 0,
+              "windowId": window?.id ?? 0, "axAction": axAction, "uiChanged": changed as Any? ?? NSNull(),
+              "verification": verification, "pointerMoved": pointerMoved as Any? ?? NSNull()])
+    } else {
+        emitText("\(ok ? "✅" : "❌") \(usedMode) click \(button)x\(count) @\(p): \(verification)")
     }
-
-    let res: [String: Any] = [
-        "ok": true, "action": "click", "mode": usedMode, "escalatedFromAX": escalated,
-        "x": p.x, "y": p.y, "button": button, "count": count,
-        "pid": pid.map { Int($0) } ?? 0,
-        "windowId": wid.map { Int($0) } ?? 0,
-        "axAction": axAction,
-        "uiChanged": changed.map { $0 } ?? NSNull(),
-        "verification": changed == nil ? "not_requested"
-            : (changed! ? "changed" : "no_observable_change"),
-        "pointerMoved": false
-    ]
-    if gJSONMode { emit(res) }
-    else {
-        var line = "✅ \(usedMode) click \(button)x\(count) @(\(Int(p.x)),\(Int(p.y)))"
-        if let pd = pid { line += " → pid \(pd)" }
-        if escalated { line += "  (AX 无变化已自动升级)" }
-        if let c = changed { line += c ? "  UI 已变化" : "  ⚠️ UI 未见变化" }
-        emitText(line)
-    }
-    exit(0)
+    exit(ok ? 0 : 3)
 }
 
 func cmdMove(_ args: Args) {
     gJSONMode = args.flag("json")
     let p = mousePointFromArgs(args)
-    moveMouse(p, pid: nil)
-    if gJSONMode { emit(["ok": true, "x": p.x, "y": p.y]) } else { emitText("✅ move @(\(Int(p.x)),\(Int(p.y)))") }
+    let (pid, wid) = eventInputTarget(args, action: "move")
+    let window = inputWindow(pid: pid, windowId: wid, containing: p)
+    if pid != nil, window == nil { fail("找不到目标窗口；请用 --window 指定", code: 5) }
+    moveMouse(p, pid: pid, window: window)
+    if gJSONMode { emit(["ok": true, "x": p.x, "y": p.y, "target": pid ?? 0, "windowId": window?.id ?? 0]) }
+    else { emitText("✅ move @\(p)") }
     exit(0)
 }
 
@@ -299,19 +394,12 @@ func cmdDrag(_ args: Args) {
     gJSONMode = args.flag("json")
     guard let x1 = args.dbl("x1"), let y1 = args.dbl("y1"),
           let x2 = args.dbl("x2"), let y2 = args.dbl("y2") else { fail("需要 --x1 --y1 --x2 --y2") }
-    var (pid, wid) = inputTarget(args)
+    let (pid, wid) = inputTarget(args)
     let mode = (args.str("mode") ?? "targeted").lowercased()
     let a = CGPoint(x: x1, y: y1), b = CGPoint(x: x2, y: y2)
-
-    // 先解析窗口与真实 pid（--window 时 pid 来自窗口归属），再做授权检查
-    var winFrame: CGRect? = nil
-    let allWins = listCGWindows(onScreenOnly: false)
-    if let w = wid, let rec = allWins.first(where: { $0.id == w }) {
-        winFrame = rec.bounds; pid = rec.pid
-    } else if let pd = pid, let best = allWins.filter({ $0.pid == pd && $0.bounds.contains(a) })
-        .min(by: { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }) {
-        wid = best.id; winFrame = best.bounds
-    }
+    guard [x1, y1, x2, y2].allSatisfy({ $0.isFinite }) else { fail("拖拽坐标必须是有限数值") }
+    guard mode == "targeted" || mode == "global" else { fail("不支持的拖拽模式: \(mode)") }
+    let window = mode == "global" && wid == nil ? nil : inputWindow(pid: pid, windowId: wid, containing: a)
     enforceGuard(pid: pid ?? 0, action: "drag")
     let wantGhost = args.flag("ghost") || ProcessInfo.processInfo.environment["WBCU_GHOST"] == "1"
     if wantGhost { ghostMove(a); usleep(100_000) }
@@ -319,9 +407,13 @@ func cmdDrag(_ args: Args) {
     var used = "targeted"
     if mode == "global" {
         guard args.flag("allow-global") else { fail("全局拖拽会移动真实指针，需 --allow-global", code: 6) }
-        dragMouse(from: a, to: b, pid: nil, windowId: wid); used = "global"
-    } else if let pd = pid, let w = wid, let f = winFrame {
-        targetedDrag(from: a, to: b, pid: pd, windowId: w, windowFrame: f)
+        requireEventAccess()
+        dragMouse(from: a, to: b, pid: nil, windowId: window?.id); used = "global"
+    } else if let window {
+        requireEventAccess()
+        guard window.bounds.contains(b) else { fail("拖拽终点不在窗口 \(window.id) 内", code: 5) }
+        guard targetedDrag(from: a, to: b, pid: window.pid, windowId: window.id,
+                           windowFrame: window.bounds) else { fail("无法投递定向拖拽", code: 3) }
     } else {
         fail("找不到目标窗口；用 --window <id> 指定，或加 --allow-global", code: 5)
     }
@@ -333,14 +425,23 @@ func cmdDrag(_ args: Args) {
 
 func cmdScroll(_ args: Args) {
     gJSONMode = args.flag("json")
-    let dx = Int32(args.int("dx") ?? 0)
-    let dy = Int32(args.int("dy") ?? args.int("pages").map { $0 * 5 } ?? -3)
-    let (pid, _) = inputTarget(args)
-    if let p = pid { enforceGuard(pid: p, action: "scroll") }
-    var p: CGPoint? = nil
-    if let x = args.dbl("x"), let y = args.dbl("y") { p = CGPoint(x: x, y: y) }
-    scrollMouse(dx: dx, dy: dy, at: p, pid: pid)
-    if gJSONMode { emit(["ok": true, "dx": dx, "dy": dy]) } else { emitText("✅ scroll dx=\(dx) dy=\(dy)") }
+    let dx = args.str("dx").map { Int32($0) } ?? 0
+    let dy = args.str("dy").map { Int32($0) }
+        ?? args.str("pages").map { raw in
+            Int32(raw).flatMap { value in
+                let (product, overflow) = value.multipliedReportingOverflow(by: 5)
+                return overflow ? nil : product
+            }
+        } ?? -3
+    guard let dx, let dy else { fail("--dx、--dy 和 --pages 需要有效的滚动量") }
+    let (pid, wid) = eventInputTarget(args, action: "scroll")
+    let point = args.str("x") != nil || args.str("y") != nil ? mousePointFromArgs(args) : nil
+    let window = inputWindow(pid: pid, windowId: wid, containing: point)
+    if pid != nil, window == nil { fail("找不到滚动目标窗口；请用 --window 指定", code: 5) }
+    let location = point ?? window.map { CGPoint(x: $0.bounds.midX, y: $0.bounds.midY) }
+    scrollMouse(dx: dx, dy: dy, at: location, pid: pid, window: window)
+    if gJSONMode { emit(["ok": true, "dx": dx, "dy": dy, "target": pid ?? 0, "windowId": window?.id ?? 0]) }
+    else { emitText("✅ scroll dx=\(dx) dy=\(dy)") }
     exit(0)
 }
 
@@ -348,11 +449,12 @@ func cmdKey(_ args: Args) {
     gJSONMode = args.flag("json")
     let spec = args.str("combo") ?? args.str("key") ?? args.positional.first ?? ""
     guard let combo = parseKeyCombo(spec) else { fail("无法解析按键: \(spec)（示例: cmd+shift+g / Return / super+c）") }
-    let (pid, _) = inputTarget(args)
-    enforceGuard(pid: pid ?? 0, action: "key \(spec)")
+    let (pid, windowID) = eventInputTarget(args, action: "key \(spec)")
     let repeatCount = args.int("repeat") ?? 1
     for _ in 0..<max(1, repeatCount) {
-        pressKeyCombo(combo, pid: pid)
+        guard pressKeyCombo(combo, pid: pid, windowID: windowID) else {
+            fail("目标窗口没有键盘焦点，或无法构造按键事件", code: 3)
+        }
         usleep(30_000)
     }
     if gJSONMode { emit(["ok": true, "combo": spec, "target": pid.map { Int($0) } ?? 0, "repeat": repeatCount]) }
@@ -364,9 +466,10 @@ func cmdType(_ args: Args) {
     gJSONMode = args.flag("json")
     let text = args.str("text") ?? args.positional.joined(separator: " ")
     guard !text.isEmpty else { fail("需要 --text") }
-    let (pid, _) = inputTarget(args)
-    enforceGuard(pid: pid ?? 0, action: "type")
-    typeText(text, pid: pid)
+    let (pid, windowID) = eventInputTarget(args, action: "type")
+    guard typeText(text, pid: pid, windowID: windowID) else {
+        fail("目标窗口没有键盘焦点，或文本事件未完整投递", code: 3)
+    }
     if gJSONMode { emit(["ok": true, "chars": text.count, "target": pid.map { Int($0) } ?? 0]) }
     else { emitText("✅ typed \(text.count) chars\(pid != nil ? " → pid \(pid!)" : "")") }
     exit(0)

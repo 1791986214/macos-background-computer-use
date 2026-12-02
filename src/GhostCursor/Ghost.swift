@@ -36,8 +36,6 @@ import Darwin
 //    动作结束后光标不该长期挂在屏幕上。1.8s 无命令就整窗隐藏。
 // ============================================================
 
-let GHOST_SOCK = "/tmp/wbcu-ghost.sock"
-
 /// 跟随窗口尺寸：对齐 Codex Software Cursor 的实测值（126×126）
 let GHOST_WIN_SIZE: CGFloat = 126
 /// 光标尖端在跟随窗口内的固定位置（视图坐标，左上原点）
@@ -47,7 +45,8 @@ let GHOST_IDLE_HIDE: Double = 1.8
 /// 覆盖层隐藏后，daemon 再多活这么久就自行退出（避免任务结束后残留进程）。
 /// 以前没有这一条：光标就算隐藏了，进程也永远挂着。
 let GHOST_EXIT_AFTER: Double = {
-    if let raw = ProcessInfo.processInfo.environment["WBCU_GHOST_EXIT_AFTER"], let v = Double(raw) {
+    if let raw = ProcessInfo.processInfo.environment["WBCU_GHOST_EXIT_AFTER"],
+       let v = Double(raw), v.isFinite {
         return max(1, v)
     }
     return 60
@@ -55,6 +54,39 @@ let GHOST_EXIT_AFTER: Double = {
 
 enum CursorPhase: String {
     case idle, moving, pressing, ok, fail
+}
+
+struct GhostAction: Equatable {
+    let id: UUID
+    let startedAt: UInt64
+    let owner: GhostSessionOwner?
+
+    init(owner: GhostSessionOwner? = nil) {
+        id = UUID()
+        startedAt = DispatchTime.now().uptimeNanoseconds
+        self.owner = owner
+    }
+
+    init?(request: [String: Any]) {
+        guard let idString = request["action"] as? String, let id = UUID(uuidString: idString),
+              let startedAt = request["actionStartedAt"] as? UInt64, startedAt > 0 else { return nil }
+        var owner: GhostSessionOwner?
+        if let rawOwner = request["owner"] {
+            guard let parsed = GhostSessionOwner(rawOwner) else { return nil }
+            owner = parsed
+        }
+        self.id = id
+        self.startedAt = startedAt
+        self.owner = owner
+    }
+
+    func payload(_ fields: [String: Any]) -> [String: Any] {
+        var result = fields
+        result["action"] = id.uuidString
+        result["actionStartedAt"] = startedAt
+        result["owner"] = owner?.dict
+        return result
+    }
 }
 
 // MARK: - 光标模型（唯一真源）
@@ -88,7 +120,8 @@ final class CursorModel {
 
     func windowFrame(_ id: CGWindowID) -> CGRect? {
         guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]],
-              let d = list.first,
+              let d = list.first, (d[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id,
+              targetPid == 0 || (d[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == targetPid,
               let b = d[kCGWindowBounds as String] as? [String: Any] else { return nil }
         return CGRect(x: (b["X"] as? Double) ?? 0, y: (b["Y"] as? Double) ?? 0,
                       width: (b["Width"] as? Double) ?? 0, height: (b["Height"] as? Double) ?? 0)
@@ -96,7 +129,8 @@ final class CursorModel {
 
     /// 窗口移动/缩放后重新换算（每 100ms）
     func refreshAnchor() {
-        guard anchored, let wid = windowId, let f = windowFrame(wid) else { return }
+        guard visible, anchored, let wid = windowId else { return }
+        guard let f = windowFrame(wid) else { hide(); return }
         target = CGPoint(x: f.minX + anchorLocal.x, y: f.minY + anchorLocal.y)
     }
 
@@ -132,7 +166,9 @@ final class CursorModel {
     }
 
     func goto(global p: CGPoint, animated: Bool, label text: String, pid: pid_t = 0) {
+        hide()
         moveFrom = display; target = p
+        background = false
         anchored = false; windowId = nil; targetPid = pid
         visible = true
         phase = animated ? .moving : .idle
@@ -143,8 +179,9 @@ final class CursorModel {
     }
 
     func goto(window: CGWindowID, local: CGPoint, animated: Bool, label text: String, pid: pid_t = 0) {
+        hide()
         anchored = true; windowId = window; anchorLocal = local
-        if pid > 0 { targetPid = pid }
+        targetPid = pid
         refreshAnchor()
         moveFrom = display; visible = true
         phase = animated ? .moving : .idle
@@ -197,6 +234,32 @@ final class GhostView: NSView {
     var model: CursorModel!
     /// 光标尖端在本视图中的位置（每帧由控制器按实际窗口原点算出）
     var anchor: CGPoint = .zero
+    private var lastLabel = ""
+    private var lastLabelWidth: CGFloat = 0
+    private var displayedLabel = ""
+    private var displayedLabelWidth: CGFloat = 0
+
+    private func fittedLabel(_ label: String, width: CGFloat, font: NSFont) -> (String, CGFloat) {
+        guard label != lastLabel || width != lastLabelWidth else {
+            return (displayedLabel, displayedLabelWidth)
+        }
+        lastLabel = label
+        lastLabelWidth = width
+        let attributes: [NSAttributedString.Key: Any] = [.font: font]
+        let ellipsis = "…"
+        var prefix = label.prefix(32)
+        var candidate = prefix.endIndex == label.endIndex ? String(prefix) : String(prefix) + ellipsis
+        var actual = (candidate as NSString).size(withAttributes: attributes).width
+        // Shorten the original prefix by whole Characters. The ellipsis never goes back into the prefix.
+        while actual > width, !prefix.isEmpty {
+            prefix = prefix.dropLast()
+            candidate = String(prefix) + ellipsis
+            actual = (candidate as NSString).size(withAttributes: attributes).width
+        }
+        displayedLabel = actual <= width ? candidate : ""
+        displayedLabelWidth = actual <= width ? actual : 0
+        return (displayedLabel, displayedLabelWidth)
+    }
 
     override var isFlipped: Bool { true }
 
@@ -249,22 +312,17 @@ final class GhostView: NSView {
             // 标签必须画得进 126×126 的小窗口：超宽就截断，不做无边界扩张
             let avail = bounds.width - p.x - 14
             if avail > 24 {
+                let font = NSFont.systemFont(ofSize: 10, weight: .medium)
+                let (text, w) = fittedLabel(m.label, width: avail - 10, font: font)
+                guard !text.isEmpty else { return }
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: 10, weight: .medium),
+                    .font: font,
                     .foregroundColor: NSColor.white.withAlphaComponent(dim)
                 ]
-                var s = m.label as NSString
-                var w = s.size(withAttributes: attrs).width
-                if w > avail - 10 {
-                    while s.length > 1, w > avail - 10 {
-                        s = (s.substring(to: s.length - 1) + "…") as NSString
-                        w = s.size(withAttributes: attrs).width
-                    }
-                }
                 let box = NSRect(x: p.x + 13, y: p.y + 4, width: min(w + 10, avail), height: 16)
                 stroke.withAlphaComponent(0.92 * dim).setFill()
                 NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
-                s.draw(in: NSRect(x: box.minX + 5, y: box.minY + 3, width: box.width - 10, height: 12),
+                (text as NSString).draw(in: NSRect(x: box.minX + 5, y: box.minY + 3, width: box.width - 10, height: 12),
                        withAttributes: attrs)
             }
         }
@@ -287,6 +345,15 @@ final class CursorController {
     var visTimer: Timer?
     private var windowShown = false
     private var visOut: [String: Any] = [:]
+    private var action: GhostAction?
+    private var lastActionStartedAt: UInt64 = 0
+    private(set) var stopping = false
+
+    func close() {
+        model.hide()
+        panel.orderOut(nil)
+        panel.close()
+    }
 
     func setup() {
         panel = GhostPanel(contentRect: NSRect(x: 0, y: 0, width: GHOST_WIN_SIZE, height: GHOST_WIN_SIZE),
@@ -312,6 +379,7 @@ final class CursorController {
 
         animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { _ in
             self.model.tick()
+            if !self.model.visible { self.action = nil }
             self.present()
         }
         anchorTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
@@ -321,7 +389,8 @@ final class CursorController {
         // 2Hz 足够（人工切窗口的动作远慢于这个频率），且只在光标可见时跑。
         visTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
             guard self.model.visible else { return }
-            self.refreshVisibility()
+            if self.action?.owner?.isActive == false { self.model.hide(); self.action = nil; return }
+            _ = self.refreshVisibility()
         }
     }
 
@@ -331,7 +400,10 @@ final class CursorController {
             if windowShown { panel.orderOut(nil); windowShown = false }
             return
         }
-        positionWindow()
+        guard positionWindow() else {
+            if windowShown { panel.orderOut(nil); windowShown = false }
+            return
+        }
         view.needsDisplay = true
         // 走 CFRunLoopRun() 时不经过 NSApp 的绘制周期，
         // 只设 needsDisplay 不会真的重绘（实测：窗口在、坐标对、画布全透明）。
@@ -346,11 +418,11 @@ final class CursorController {
     /// 目标在副屏（尤其负 X 的左侧屏）时，窗口会被夹回主屏，
     /// 于是「画的位置」和「点的位置」不是同一处。
     /// 现在按点选屏，坐标换算统一走 DisplayCoordinateTransformer。
-    private func positionWindow() {
+    private func positionWindow() -> Bool {
         let displays = DisplayCoordinateTransformer.liveDisplays()
         guard let disp = DisplayCoordinateTransformer.display(containingCG: model.display,
                                                              displays: displays),
-              let primary = displays.first(where: { $0.isPrimary }) ?? displays.first else { return }
+              let primary = displays.first(where: { $0.isPrimary }) ?? displays.first else { return false }
         let screenRect = disp.cgFrame
         var originCG = CGPoint(x: model.display.x - GHOST_TIP.x,
                                y: model.display.y - GHOST_TIP.y)
@@ -370,6 +442,7 @@ final class CursorController {
         // 尖端位置由「实际窗口原点」反推，夹屏后依然指向真实像素
         view.anchor = CGPoint(x: model.display.x - originCG.x,
                               y: model.display.y - originCG.y)
+        return true
     }
 
     /// 目标点还归不归目标窗口？不归就整窗隐藏
@@ -391,32 +464,64 @@ final class CursorController {
     }
 
     func handle(_ o: [String: Any]) -> [String: Any] {
-        let op = (o["op"] as? String) ?? (o["cmd"] as? String) ?? ""
+        let op = (o["op"] as? String) ?? ""
+        if op == "ping" { return ["ok": !stopping] }
+        guard !stopping else { return ["ok": false, "error": "daemon_stopping"] }
+        let requestedAction = GhostAction(request: o)
+        if requestedAction == nil, o["action"] != nil || o["owner"] != nil {
+            return ["ok": false, "error": "invalid_action"]
+        }
         let animated = (o["animate"] as? Bool) ?? true
         let label = (o["label"] as? String) ?? ""
-        let pid = pid_t((o["pid"] as? Int) ?? 0)
+        let pid = (o["pid"] as? Int).flatMap(pid_t.init(exactly:)) ?? 0
+        let window = (o["windowId"] as? Int).flatMap(CGWindowID.init(exactly:))
         switch op {
-        case "goto":
-            if let wid = o["windowId"] as? Int, wid > 0,
-               let lx = o["localX"] as? Double, let ly = o["localY"] as? Double {
-                model.goto(window: CGWindowID(wid), local: CGPoint(x: lx, y: ly),
+        case "goto", "move":
+            if let requestedAction,
+               requestedAction.startedAt <= lastActionStartedAt
+                    || requestedAction.owner?.matches(window: window, pid: pid) == false {
+                return ["ok": false, "error": "stale_action"]
+            }
+            if let window, window > 0,
+               let x = o["localX"] as? Double, let y = o["localY"] as? Double, x.isFinite, y.isFinite {
+                model.goto(window: window, local: CGPoint(x: x, y: y),
                            animated: animated, label: label, pid: pid)
-                refreshVisibility()          // 先判可见，再决定画不画
-            } else if let x = o["x"] as? Double, let y = o["y"] as? Double {
-                model.goto(global: CGPoint(x: x, y: y), animated: animated, label: label, pid: pid)
+                _ = refreshVisibility()
+            } else if o["windowId"] == nil,
+                      let x = o["x"] as? Double, let y = o["y"] as? Double, x.isFinite, y.isFinite {
+                model.goto(global: CGPoint(x: x, y: y), animated: op == "goto" && animated,
+                           label: label, pid: pid)
                 model.suppressed = false
+            } else {
+                return ["ok": false, "error": "invalid_position"]
             }
-        case "move":
-            if let x = o["x"] as? Double, let y = o["y"] as? Double {
-                model.goto(global: CGPoint(x: x, y: y), animated: false, label: label, pid: pid)
-                model.suppressed = false
+            action = requestedAction
+            if let requestedAction { lastActionStartedAt = requestedAction.startedAt }
+        case "press", "click", "feedback":
+            guard model.visible, requestedAction == action, requestedAction?.owner?.isActive != false else {
+                return ["ok": false, "error": "stale_action"]
             }
-        case "press", "click":
-            model.press(label: label)
-        case "feedback":
-            model.feedback((o["ok"] as? Bool) ?? true, label: label)
+            if op == "feedback" {
+                model.feedback((o["ok"] as? Bool) ?? true, label: label)
+            } else {
+                model.press(label: label)
+            }
         case "hide":
+            // Public ghost hide is an operator command. Scoped messages must still own the cursor.
+            guard requestedAction == nil || requestedAction == action else {
+                return ["ok": false, "error": "stale_action"]
+            }
             model.hide()
+            action = nil
+        case "end":
+            let owners = (o["owners"] as? [[String: Any]] ?? []).compactMap(GhostSessionOwner.init)
+            if let owner = action?.owner, owners.contains(owner), !owner.isActive {
+                model.hide()
+                action = nil
+            }
+            if !model.visible, o["quitIfIdle"] as? Bool == true, allSessions().isEmpty {
+                stopping = true
+            }
         case "vis":
             _ = refreshVisibility()
             if model.anchored, let wid = model.windowId, model.targetPid > 0 {
@@ -425,9 +530,11 @@ final class CursorController {
             }
         case "quit":
             model.hide()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { NSApp.terminate(nil) }
-        default:
+            stopping = true
+        case "state":
             break
+        default:
+            return ["ok": false, "error": "unknown_operation"]
         }
         // 立刻把窗口摆到新位置再返回状态：
         // 只靠 60fps 定时器的话，命令回包里带上的是「上一帧」的位置，
@@ -435,6 +542,9 @@ final class CursorController {
         present()
         var s = model.snapshot
         s["ok"] = true
+        s["stopping"] = stopping
+        s["owner"] = action?.owner?.dict
+        s["action"] = action?.id.uuidString
         s["winW"] = GHOST_WIN_SIZE
         s["winH"] = GHOST_WIN_SIZE
         s["winX"] = round(panel.frame.minX)          // AppKit 坐标（左下原点）
@@ -455,126 +565,96 @@ final class CursorController {
 
 // MARK: - Socket（每条命令回一行 JSON 状态）
 final class GhostServer {
-    let controller: CursorController
-    var listenFD: Int32 = -1
+    private let controller: CursorController
+    private let endpoint: GhostEndpoint
+    private let listenFD: Int32
 
-    init(controller: CursorController) { self.controller = controller }
+    init?(controller: CursorController, endpoint: GhostEndpoint) {
+        guard var addr = endpoint.socketAddress() else { return nil }
+        self.controller = controller
+        self.endpoint = endpoint
+        listenFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard listenFD >= 0 else { return nil }
+        guard withGhostAddress(&addr, { bind(listenFD, $0, $1) }) == 0 else {
+            close(listenFD)
+            return nil
+        }
+        guard chmod(endpoint.socketPath, 0o600) == 0, listen(listenFD, 16) == 0 else {
+            close(listenFD)
+            unlink(endpoint.socketPath)
+            return nil
+        }
+    }
 
     func start() {
-        unlink(GHOST_SOCK)
-        listenFD = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard listenFD >= 0 else { return }
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = Array(GHOST_SOCK.utf8)
-        withUnsafeMutablePointer(to: &addr.sun_path) { p in
-            p.withMemoryRebound(to: CChar.self, capacity: 104) { dst in
-                for (i, b) in pathBytes.enumerated() where i < 103 { dst[i] = CChar(bitPattern: b) }
-            }
-        }
-        let size = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let ok = withUnsafePointer(to: &addr) { p in
-            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listenFD, $0, size) }
-        }
-        guard ok == 0, listen(listenFD, 8) == 0 else { return }
         DispatchQueue.global(qos: .userInitiated).async { self.acceptLoop() }
+    }
+
+    func stop() {
+        controller.close()
+        unlink(endpoint.socketPath)
+        // exit closes the listener and the daemon lock together, after socket cleanup.
+        exit(0)
     }
 
     private func acceptLoop() {
         while true {
             let fd = accept(listenFD, nil, nil)
-            if fd < 0 { break }
-            DispatchQueue.global().async {
-                var buf = [UInt8](repeating: 0, count: 4096)
-                var acc = Data()
-                while true {
-                    let n = read(fd, &buf, buf.count)
-                    if n <= 0 { break }
-                    acc.append(contentsOf: buf[0..<n])
-                    while let nl = acc.firstIndex(of: 0x0A) {
-                        let line = acc.subdata(in: acc.startIndex..<nl)
-                        acc.removeSubrange(acc.startIndex...nl)
-                        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
-                        var reply: [String: Any] = [:]
-                        let sem = DispatchSemaphore(value: 0)
-                        DispatchQueue.main.async {
-                            reply = self.controller.handle(obj)
-                            sem.signal()
-                        }
-                        _ = sem.wait(timeout: .now() + 1.0)
-                        if let d = try? JSONSerialization.data(withJSONObject: reply, options: [.sortedKeys]),
-                           let s = String(data: d, encoding: .utf8) {
-                            _ = (s + "\n").withCString { write(fd, $0, strlen($0)) }
-                        }
-                    }
-                }
-                close(fd)
+            if fd == -1, errno == EINTR { continue }
+            guard fd >= 0 else { return }
+            let stopping = process(fd)
+            close(fd)
+            if stopping {
+                DispatchQueue.main.async { self.stop() }
+                return
             }
         }
     }
-}
 
-func ghostPidPath() -> String {
-    stateDir().appendingPathComponent("ghost.pid").path
-}
-
-func runGhostDaemon() {
-    // 记 pid：`ghost stop` 要靠它确认进程真的死了。
-    // 以前 stop 只发 quit + 删 socket 就报「已停止」，进程还在跑（实测踩到）。
-    try? String(getpid()).write(toFile: ghostPidPath(), atomically: true, encoding: .utf8)
-    signal(SIGTERM) { _ in
-        // 收到 TERM 就干净退出；在信号处理里只做 exit，避免和 RunLoop 抢锁
-        unlink(ghostPidPath().cString(using: .utf8)!)
-        exit(0)
+    private func process(_ fd: Int32) -> Bool {
+        guard ghostPeerIsCurrentUser(fd), configureGhostSocket(fd, timeoutMs: 500),
+              let request = readGhostMessage(from: fd),
+              request["protocol"] as? Int == ghostProtocol else { return false }
+        var response = DispatchQueue.main.sync { controller.handle(request) }
+        response["protocol"] = ghostProtocol
+        response["pid"] = Int(getpid())
+        _ = writeGhostMessage(response, to: fd)
+        return response["stopping"] as? Bool == true
     }
+}
+
+func runGhostDaemon() -> Int32 {
+    guard ghostIsOverlayBundle(.main) else { return 1 }
+    let endpoint = GhostEndpoint.current
+    guard endpoint.prepare(), let daemonLock = endpoint.lock("daemon.lock", blocking: false) else { return 1 }
+    defer { close(daemonLock) }
+    guard endpoint.removeStaleSocket() else { return 1 }
 
     let app = NSApplication.shared
-    // ⚠️ 这里不能随便改成 .prohibited。
-    //
-    // 覆盖层只需要「能画」，不需要「能激活」，所以默认保持 .accessory，
-    // 但真正的「不抢前台」是由 ThirdHandOverlay.app 的 LSUIElement 身份保证的
-    // （见 v0.4.1 结论：作为普通可激活进程 run() 会顶掉用户前台）。
-    // 万一某些系统版本上画不出窗口，可用 WBCU_GHOST_POLICY=prohibited 回退。
-    let policy = ProcessInfo.processInfo.environment["WBCU_GHOST_POLICY"] ?? "accessory"
-    app.setActivationPolicy(policy == "prohibited" ? .prohibited : .accessory)
+    // The bundle must have been started with accessory policy. Never transition a regular app.
+    guard app.activationPolicy() == .accessory else { return 1 }
     app.isAutomaticCustomizeTouchBarMenuItemEnabled = false
     let controller = CursorController()
-    let server = GhostServer(controller: controller)
     controller.setup()
+    guard let server = GhostServer(controller: controller, endpoint: endpoint) else { return 1 }
     server.start()
 
-    // 空闲自退：daemon 是常驻的，但「任务结束后永久驻场」不是常驻，是赖着不走。
-    // 隐藏超过 GHOST_EXIT_AFTER 秒且无任何操作 → 清掉 socket 与 pid 文件后退出。
-    let watchdog = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
+    signal(SIGTERM, SIG_IGN)
+    signal(SIGINT, SIG_IGN)
+    let terminationSignals = [SIGTERM, SIGINT].map { sig -> DispatchSourceSignal in
+        let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+        source.setEventHandler { server.stop() }
+        source.resume()
+        return source
+    }
+    let watchdog = Timer(timeInterval: 1, repeats: true) { _ in
         let model = controller.model
         guard !model.visible,
               Date().timeIntervalSince(model.lastTouchAt) > GHOST_EXIT_AFTER else { return }
-        unlink(ghostPidPath().cString(using: .utf8)!)
-        try? FileManager.default.removeItem(atPath: GHOST_SOCK_PATH)
-        exit(0)
+        server.stop()
     }
     RunLoop.main.add(watchdog, forMode: .common)
-
-    // 用 CFRunLoopRun() 而不是 app.run()：
-    // app.run() 会走 NSApplication 的启动完成流程，其中包含「把自己变成活动应用」，
-    // 于是用户的当前前台被顶掉（实测 WorkBuddy → wbcu）。
-    // 结论（实测）：
-    //   * 绕开 app.run() 用 CFRunLoopRun() → 不抢焦点，但 AppKit 绘制周期起不来，
-    //     覆盖层永远透明（窗口在、坐标对、画面空）。
-    //   * NSApp.deactivate() → 抢到的激活不会还回去，无效。
-    //   * 在 CLI 里还原前台 → 太早，被 daemon 随后的激活覆盖（竞态）。
-    // 所以：照常 run()，由 daemon 自己在启动完成后把前台还给用户原来的 App。
-    if let raw = ProcessInfo.processInfo.environment["WBCU_GHOST_RESTORE_PID"],
-       let restorePid = pid_t(raw) {
-        for delay in [0.15, 0.45, 0.9] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                guard let app = NSRunningApplication(processIdentifier: restorePid),
-                      !app.isTerminated else { return }
-                if NSWorkspace.shared.frontmostApplication?.processIdentifier != restorePid {
-                    app.activate(options: [])
-                }
-            }
-        }
-    }
-    app.run()
+    withExtendedLifetime(terminationSignals) { app.run() }
+    server.stop()
+    return 0
 }

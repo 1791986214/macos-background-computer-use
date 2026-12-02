@@ -1,6 +1,6 @@
 ---
 name: workbuddy-third-hand
-version: 0.6.7
+version: 0.6.8
 description: WorkBuddy Third Hand —— 给 WorkBuddy 的第三只手，macOS 与 Windows 双平台。用各自平台的原生技术（macOS：ScreenCaptureKit + Accessibility + 进程级事件投递；Windows：Windows.Graphics.Capture + UI Automation + 定向窗口消息）在后台操作指定应用，优先不抢占用户真实鼠标、不切换前台、不抢键盘焦点，并且每次操作都读值验证。当用户要求「帮我操作另一个应用」「在后台完成桌面任务」「不要影响我正在用的鼠标」「读一下另一个应用里的信息」「点一下那个按钮」「同时在两个应用里干活」「用虚拟鼠标操作某个窗口」，或需要在计算器 / 记事本 / 文件资源管理器 / Finder / 文本编辑 / Electron 应用里做自动化时使用。
 agent_created: true
 ---
@@ -82,13 +82,22 @@ wbcu.exe version
 
 本技能是**第 3 档**，不是万能替代品。能在终端里干的事不要动 GUI。
 
-### 可选的办公 CLI 样例（macOS）
+### macOS 办公文件与工作流
 
-在仓库根目录，`python3 harnesses/discover.py` 可只读检查 `textutil`、`soffice` 和
-`agent-browser` 的可执行路径。检测到路径仅表示程序存在，浏览器 MCP 注册状态需由宿主确认。
-`python3 harnesses/textutil.py extract <文件> --json` 提取正文，
-`python3 harnesses/textutil.py txt-to-rtf <UTF-8.txt> <新文件.rtf> --json` 转换并回读校验。
-需要办公文件内容时可直接调用，无需建立桌面会话。详见 `docs/office-harness.md`。
+Mac 完整包和仓库安装脚本提供三个工具，使用 Python 3.9+。
+
+```bash
+"$HOME/.local/bin/wbcu-discover"
+"$HOME/.local/bin/wbcu-textutil" extract './来稿.rtf' --json
+"$HOME/.local/bin/wbcu-textutil" txt-to-rtf './稿件.txt' './稿件.rtf' --json
+"$HOME/.local/bin/wbcu-workflow" learn --help
+"$HOME/.local/bin/wbcu-workflow" replay --help
+```
+
+`wbcu-discover` 只检查本地 `textutil`、`soffice` 和 `agent-browser` 的可执行路径。
+浏览器 MCP 注册状态由宿主确认。办公文件提取和转换无需桌面会话。
+`wbcu-workflow` 使用已安装的同目录 `wbcu`，对一个应用构建下的既有会话学习或重放逐步验证的 AXPress。
+详情在 `~/.local/share/wbcu/docs/office-harness.md` 和 `~/.local/share/wbcu/docs/workflow-memory.md`。
 
 ### 网页 vs 原生：先选对工具
 

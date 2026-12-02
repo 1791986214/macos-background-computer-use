@@ -1,13 +1,16 @@
 # macOS 办公文件 Harness
 
-仓库提供两个独立的可选脚本，使用 Python 3.9+ 标准库。办公脚本调用 macOS 自带的 `/usr/bin/textutil`，只处理指定的本地文件，无需桌面会话。
+Mac 完整包和仓库安装脚本将下面三个工具安装在 `~/.local/bin`，使用 Python 3.9+ 标准库。办公文件处理调用 macOS 自带的 `/usr/bin/textutil`，只处理指定的本地文件，无需桌面会话。
 
 ```sh
-python3 harnesses/discover.py
-python3 harnesses/textutil.py extract './来稿.rtf'
-python3 harnesses/textutil.py extract './来稿.docx' --json
-python3 harnesses/textutil.py txt-to-rtf './稿件.txt' './稿件.rtf' --json
+"$HOME/.local/bin/wbcu-discover"
+"$HOME/.local/bin/wbcu-textutil" extract './来稿.rtf'
+"$HOME/.local/bin/wbcu-textutil" extract './来稿.docx' --json
+"$HOME/.local/bin/wbcu-textutil" txt-to-rtf './稿件.txt' './稿件.rtf' --json
+"$HOME/.local/bin/wbcu-workflow" --help
 ```
+
+从仓库直接使用时，可分别运行 `python3 harnesses/discover.py`、`python3 harnesses/textutil.py` 和 `python3 harnesses/workflow.py`。工作流使用同目录的已安装引擎，操作前需要有效的 Mac 会话。详见随包提供的 `~/.local/share/wbcu/docs/workflow-memory.md`。
 
 - `extract` 支持 `.txt`、`.rtf`、`.doc`、`.docx`、`.odt`、`.html`、`.wordml`。正文以 UTF-8 输出到 stdout。JSON 模式下正文位于 `text` 字段。
 - `txt-to-rtf` 接受 UTF-8 编码（可带 BOM）的 `.txt` 和一个新建 `.rtf` 路径。先检查暂存的 RTF 文件，再用 `textutil` 回读并比较正文。比较时将 CRLF 和 CR 换行规范为 LF。校验通过后以原子的硬链接操作发布结果，要求输出目录的文件系统支持硬链接，已存在的输出路径（含符号链接）会保留并返回错误。JSON 成功返回 `output` 和 `verification: "textutil_round_trip"`。
